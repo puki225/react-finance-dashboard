@@ -77,7 +77,7 @@ const COLS = [
   { key: 'product_title',    label: 'Product',         sortable: false, width: '1fr'  },
   { key: 'units_sold',       label: 'Units',           sortable: true,  width: '10%'  },
   { key: 'gross_sales',      label: 'Revenue',         sortable: true,  width: '11%'  },
-  { key: 'gross_margin_pct', label: 'Margin %',        sortable: true,  width: '8%'   },
+  { key: 'gross_margin_pct', label: 'Margin £',        sortable: true,  width: '8%'   },
   { key: 'product_contribution', label: 'Prod Contrib £', sortable: true, width: '10%'  },
   { key: 'roi',              label: 'ROI',             sortable: false, width: '7%'   },
   { key: 'acos',             label: 'ACOS',            sortable: false, width: '11%'  },
@@ -464,6 +464,7 @@ export default function ProductBreakdown() {
   }, [rows]);
 
   const totalMargin = totals.net_revenue > 0 ? (totals.gross_profit / totals.net_revenue * 100) : 0;
+  const totalContributionPct = totals.net_revenue > 0 ? (totals.product_contribution / totals.net_revenue * 100) : 0;
   const totalRoi = totals.total_cogs > 0 ? (totals.product_contribution / totals.total_cogs * 100) : 0;
   const totalHasPpc = totals.ppc_cost > 0;
   const totalAcos = totalHasPpc && totals.ad_sales > 0 ? (totals.ppc_cost / totals.ad_sales * 100) : 0;
@@ -576,15 +577,16 @@ export default function ProductBreakdown() {
               <span style={{ fontSize: 12, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>{fmt(totals.net_revenue)}</span>
             </div>
 
-            {/* Margin % */}
+            {/* Margin £, with the % underneath */}
             <div style={{ padding: '13px 8px', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2 }}>
-              <span style={{ fontSize: 16, fontWeight: 700, fontFamily: 'var(--mono)', color: totalMargin >= 20 ? 'var(--green)' : totalMargin >= 10 ? 'var(--amber)' : 'var(--red)' }}>{fmtPct(totalMargin)}</span>
-              <span style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>gross</span>
+              <span style={{ fontSize: 16, fontWeight: 700, fontFamily: 'var(--mono)', color: totals.gross_profit >= 0 ? 'var(--text)' : 'var(--red)' }}>{fmt(totals.gross_profit)}</span>
+              <span style={{ fontSize: 11, fontFamily: 'var(--mono)', color: totalMargin >= 20 ? 'var(--green)' : totalMargin >= 10 ? 'var(--amber)' : 'var(--red)' }}>{fmtPct(totalMargin)}</span>
             </div>
 
-            {/* Contribution £ */}
-            <div style={{ padding: '13px 8px', display: 'flex', alignItems: 'center' }}>
+            {/* Contribution £, with the % (of net revenue) underneath */}
+            <div style={{ padding: '13px 8px', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2 }}>
               <span style={{ fontSize: 15, fontWeight: 700, fontFamily: 'var(--mono)', color: totals.product_contribution >= 0 ? 'var(--text)' : 'var(--red)' }}>{fmt(totals.product_contribution)}</span>
+              <span style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>{fmtPct(totalContributionPct)}</span>
             </div>
 
             {/* ROI */}
@@ -627,7 +629,9 @@ export default function ProductBreakdown() {
           const expanded = expandedSku === row.sku;
           const netRev = parseFloat(row.net_revenue || 0);
           const marginPct = parseFloat(row.gross_margin_pct || 0);
+          const grossProfit = parseFloat(row.gross_profit || 0);
           const productContribution = parseFloat(row.product_contribution ?? row.gross_profit ?? 0);
+          const contributionPct = netRev > 0 ? (productContribution / netRev * 100) : 0;
           const totalCogs = parseFloat(row.total_cogs || 0);
           const hasCogs = totalCogs > 0;
           // Product Breakdown ROI = Product Contribution / COGS (per-SKU, before OPEX is
@@ -690,20 +694,23 @@ export default function ProductBreakdown() {
                   <span style={{ fontSize: 12, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>{fmt(row.net_revenue)}</span>
                 </div>
 
-                {/* Margin % */}
+                {/* Margin £, with the % underneath */}
                 <div style={{ padding: '13px 8px', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2 }}>
                   {hasCogs ? (
                     <>
-                      <span style={{ fontSize: 16, fontWeight: 700, fontFamily: 'var(--mono)', color: marginPct >= 20 ? 'var(--green)' : marginPct >= 10 ? 'var(--amber)' : 'var(--red)' }}>{fmtPct(marginPct)}</span>
-                      <span style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>gross</span>
+                      <span style={{ fontSize: 16, fontWeight: 700, fontFamily: 'var(--mono)', color: grossProfit >= 0 ? 'var(--text)' : 'var(--red)' }}>{fmt(grossProfit)}</span>
+                      <span style={{ fontSize: 11, fontFamily: 'var(--mono)', color: marginPct >= 20 ? 'var(--green)' : marginPct >= 10 ? 'var(--amber)' : 'var(--red)' }}>{fmtPct(marginPct)}</span>
                     </>
                   ) : <span style={{ fontSize: 12, color: 'var(--muted)' }}>—</span>}
                 </div>
 
-                {/* Contribution £ */}
-                <div style={{ padding: '13px 8px', display: 'flex', alignItems: 'center' }}>
+                {/* Contribution £, with the % (of net revenue) underneath */}
+                <div style={{ padding: '13px 8px', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2 }}>
                   {hasCogs ? (
-                    <span style={{ fontSize: 15, fontWeight: 700, fontFamily: 'var(--mono)', color: productContribution >= 0 ? 'var(--text)' : 'var(--red)' }}>{fmt(productContribution)}</span>
+                    <>
+                      <span style={{ fontSize: 15, fontWeight: 700, fontFamily: 'var(--mono)', color: productContribution >= 0 ? 'var(--text)' : 'var(--red)' }}>{fmt(productContribution)}</span>
+                      <span style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>{fmtPct(contributionPct)}</span>
+                    </>
                   ) : (
                     <span style={{ fontSize: 12, color: 'var(--muted)' }}>No COGS</span>
                   )}
