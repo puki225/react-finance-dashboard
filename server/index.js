@@ -1556,6 +1556,13 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
     const adjustmentItemsByPeriod = {}; // { period: { [feeType]: amount } } — itemized, for the dropdown
     const feeTypeTotals = {}; // { feeType: totalAbsAmount } — for sorting which rows to show
     const adjustmentTypeTotals = {}; // { feeType: totalAbsAmount } — same, for Adjustments dropdown
+    // FBAPerUnitFulfillmentFee is Amazon's own name for an MCF (Multi-Channel Fulfillment)
+    // charge — amazon-spapi-proxy's finances sync folds these into the generic account-fees
+    // bucket (see its S02- handling) because they can't always be linked back to a specific
+    // Shopify order, but it's still a product-attributable fulfillment cost like the
+    // order-matched MCF fees above, not an account-wide overhead — kept out of
+    // accountFeesByPeriod/OPEX and merged into lineFees.mcf (Fees) below instead.
+    const mcfAccountFeeByPeriod = {}; // { period: amount } — raw GBP, same convention as accountFeesByPeriod
     for (const r of accountFeesResult.rows) {
       const key = r.period.toISOString().split('T')[0];
       const amt = parseFloat(r.amount || 0);
@@ -1564,6 +1571,8 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
         if (!adjustmentItemsByPeriod[key]) adjustmentItemsByPeriod[key] = {};
         adjustmentItemsByPeriod[key][r.fee_type] = (adjustmentItemsByPeriod[key][r.fee_type] || 0) + amt;
         adjustmentTypeTotals[r.fee_type] = (adjustmentTypeTotals[r.fee_type] || 0) + Math.abs(amt);
+      } else if (r.fee_type === 'FBAPerUnitFulfillmentFee') {
+        mcfAccountFeeByPeriod[key] = (mcfAccountFeeByPeriod[key] || 0) + amt;
       } else {
         if (!accountFeesByPeriod[key]) accountFeesByPeriod[key] = {};
         accountFeesByPeriod[key][r.fee_type] = (accountFeesByPeriod[key][r.fee_type] || 0) + amt;
@@ -1629,9 +1638,12 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
         giftwrap: -fx(r?.fee_giftwrap || 0),
         shipping_chargeback: -fx(r?.fee_shipping_chargeback || 0),
         refund_admin_fee: -fx(refundFees.refund_admin_fee || 0), // negative: a charge
-        // MCF fee is period-keyed independently (from amazon_mcf_fees), not part of the Amazon
-        // order-line query above, since the underlying order is a Shopify order fulfilled via FBA.
-        mcf: -fx(mcfByPeriod[periodKey] || 0),
+        // MCF fee, combining both sources this account has: the order-matched sync
+        // (amazon_mcf_fees, period-keyed independently of the Amazon order-line query above
+        // since the underlying order is a Shopify order fulfilled via FBA) and the
+        // unmatched-but-still-real charges Amazon's Financial Events report under
+        // FBAPerUnitFulfillmentFee (see mcfAccountFeeByPeriod above — already negative).
+        mcf: -fx(mcfByPeriod[periodKey] || 0) + fx(mcfAccountFeeByPeriod[periodKey] || 0),
       };
       const lineFeesTotal = Object.values(lineFees).reduce((s, v) => s + v, 0); // negative
       const accountFeesRaw = accountFeesByPeriod[periodKey] || {};
@@ -1751,6 +1763,7 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
       ...Object.keys(accountFeesByPeriod),
       ...Object.keys(adjustmentsByPeriod),
       ...Object.keys(mcfByPeriod),
+      ...Object.keys(mcfAccountFeeByPeriod),
     ]);
     const linesByPeriod = {};
     for (const r of linesResult.rows) linesByPeriod[r.period.toISOString().split('T')[0]] = r;
@@ -1796,6 +1809,7 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
     vineUnitsByPeriod['__total__'] = sumMap(vineUnitsByPeriod);
     adjustmentsByPeriod['__total__'] = sumMap(adjustmentsByPeriod);
     mcfByPeriod['__total__'] = sumMap(mcfByPeriod);
+    mcfAccountFeeByPeriod['__total__'] = sumMap(mcfAccountFeeByPeriod);
     accountFeesByPeriod['__total__'] = {};
     for (const ft of accountFeeTypes) {
       accountFeesByPeriod['__total__'][ft] = perPeriodAccountFees.reduce((s, m) => s + (m[ft] || 0), 0);
@@ -5268,12 +5282,16 @@ app.get('/api/pnl-variance', async (req, res) => {
       const drivers = { price: b.price_effect, cogs: b.cogs_effect, freight: b.freight_effect, amz_fee: b.amz_fee_effect, fba_fee: b.fba_fee_effect, mix: b.mix_effect };
       const dominant = Object.keys(drivers).reduce((a, k) => Math.abs(drivers[k]) > Math.abs(drivers[a]) ? k : a);
       const down = drivers[dominant] < 0;
+      // "FBA Fees" is really fulfillment cost in general now (fee_fba sums real FBA fees on
+      // Amazon orders and MCF fees on Shopify orders fulfilled out of FBA inventory) — only
+      // the mixed/"All" channel view needs the umbrella term, same as PVM.js's own label.
+      const fulfillmentLabel = channel === 'amazon' ? 'FBA' : channel === 'shopify' ? 'MCF' : 'Fulfillment';
       const text = {
         price: down ? 'Price erosion driving it — pay close attention to price.' : 'Price gains driving it.',
         cogs: down ? 'Std COGS inflation is the main drag — review supplier/unit costs.' : 'Std COGS improvement is the main driver.',
         freight: down ? 'Inbound freight cost is the main drag.' : 'Lower freight cost is the main driver.',
         amz_fee: down ? 'Amazon referral/closing fees are the main drag.' : 'Lower Amazon fees are the main driver.',
-        fba_fee: down ? 'FBA fulfillment fees are the main drag.' : 'Lower FBA fees are the main driver.',
+        fba_fee: down ? `${fulfillmentLabel} fees are the main drag.` : `Lower ${fulfillmentLabel} fees are the main driver.`,
         mix: 'A shift in product mix is the main driver — check which SKUs gained or lost share.',
       }[dominant];
       const memberField = { price: 'price_effect', cogs: 'cogs_effect', freight: 'freight_effect', amz_fee: 'amz_fee_effect', fba_fee: 'fba_fee_effect', mix: 'mix_effect_pct' }[dominant];
