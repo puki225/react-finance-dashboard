@@ -5166,20 +5166,40 @@ app.get('/api/pvm', async (req, res) => {
 });
 
 // ─── P&L Variance board ─────────────────────────────────────────────────────────────────
-// Zebra-BI-style variance view: every P&L line vs a comparison period, each shown as an
-// absolute £ bar plus that same delta expressed as a % of the CURRENT period's net revenue
-// (the standard normalization, so a swing is judged against how big the business is now,
-// not against its own prior magnitude). A handful of lines also carry a plain-English
-// "what's driving this" insight, sourced from data this app already computes elsewhere
-// (the PVM Price/Volume/Mix and margin-% bridges, itemized OPEX fee/adjustment types,
-// per-SKU ad spend) — never invented. Lines with no wired root-cause source yet (a literal
-// "Fixed OPEX" category, or per-CAMPAIGN Amazon Ads data — this account's Ads data is only
-// synced at SKU/ASIN level, see amazon_ppc_product_performance) just show their bars.
-const PNL_VARIANCE_REV_THRESHOLD_PCT = 1.0; // £ lines: insight-eligible once |delta| >= this % of net revenue
-const PNL_VARIANCE_PP_THRESHOLD = 0.5;      // rate lines (Margin%/TACOS): insight-eligible once |delta| >= this many points
+// Zebra-BI-style variance view (PY/AC value bars + a Δ bar + a Δ% indicator per line), but
+// over a short, simplified set of this business's own key KPIs rather than a full P&L
+// waterfall. Every KPI's value is normalized to a plain positive magnitude for display (a
+// cost going UP always means a longer bar/a positive Δ — favorable/unfavorable is carried
+// separately in `direction`, not in the sign), matching how the reference chart shows
+// "Product cost" growing as a positive delta colored unfavorable, not as a more-negative
+// number. Δ% is the classic variance % (Δ ÷ |PY|), not a %-of-revenue normalization.
+//
+// Only a HUGE swing gets a root-cause insight (small noise stays a plain bar) — and where
+// the underlying driver is attributable to specific products, the insight names the ASIN(s)
+// most responsible (not just "price" or "a fee type"), for the client to render as a
+// hoverable chip with a product-image popup. Sourced from data this app already computes
+// elsewhere (the PVM Price/Volume/Mix and margin-% bridges' own per-member breakdown,
+// itemized OPEX fee/adjustment types, per-SKU ad spend) — never invented. A driver that
+// isn't concentrated in one or two ASINs (a diffuse mix shift across many SKUs) just keeps
+// the category-level text with no ASIN named, rather than pointing at a token contributor.
+const HUGE_PCT_THRESHOLD = 20; // £ KPIs: insight-eligible once |Δ| >= this % of the comparison period's value
+const HUGE_PP_THRESHOLD = 2.0; // rate KPIs (Margin%/TACOS): insight-eligible once |Δ| >= this many points
+const ASIN_ATTRIBUTION_SHARE = 0.10; // name an ASIN only if it explains >= this share of the dominant driver
 
-function pnlVarianceLine(key, label, s1, s2) {
-  return { key, label, unit: 'currency', direction: 'higher_better', s1, s2, delta: s2 - s1, insight: null };
+// Every £ KPI is shown as a plain positive magnitude (Zebra BI convention) — `rawS1`/`rawS2`
+// are the signed values straight out of computePnl's totals; `forceAbs` flips the ones this
+// app stores as a signed outflow (ppc_cost, opex.total) so an increase always reads as the
+// bar getting longer, with `direction` alone carrying whether that's good or bad.
+function pnlKpi(key, label, rawS1, rawS2, { direction = 'higher_better', forceAbs = false } = {}) {
+  const s1 = forceAbs ? Math.abs(rawS1) : rawS1;
+  const s2 = forceAbs ? Math.abs(rawS2) : rawS2;
+  const delta = s2 - s1;
+  const delta_pct = s1 !== 0 ? (delta / Math.abs(s1) * 100) : null;
+  return {
+    key, label, unit: 'currency', direction, s1, s2, delta, delta_pct,
+    huge: delta_pct !== null && Math.abs(delta_pct) >= HUGE_PCT_THRESHOLD,
+    insight: null,
+  };
 }
 
 app.get('/api/pnl-variance', async (req, res) => {
@@ -5197,40 +5217,31 @@ app.get('/api/pnl-variance', async (req, res) => {
     const t1 = pnl1.totals, t2 = pnl2.totals;
     const n = (v) => parseFloat(v || 0);
     const sym = pnl2.currency_symbol;
-    const netRevenue2 = n(t2.net_revenue);
-    const pctOfRev = (delta) => netRevenue2 !== 0 ? (delta / netRevenue2 * 100) : 0;
+    const fmtMoneySigned = (v) => (v >= 0 ? '+' : '−') + sym + Math.round(Math.abs(v)).toLocaleString('en-GB');
+    const fmtPpSigned = (v) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1) + 'pp';
 
-    const lines = [
-      pnlVarianceLine('gross_sales', 'Gross Sales', n(t1.gross_sales), n(t2.gross_sales)),
-      pnlVarianceLine('discounts', 'Discounts', n(t1.total_discounts), n(t2.total_discounts)),
-      pnlVarianceLine('net_revenue', 'Net Revenue', n(t1.net_revenue), n(t2.net_revenue)),
-      pnlVarianceLine('refunds', 'Refunds', n(t1.total_refunded), n(t2.total_refunded)),
-      pnlVarianceLine('net_sales', 'Net Sales', n(t1.net_sales), n(t2.net_sales)),
-      pnlVarianceLine('cogs', 'COGS', n(t1.cogs.total), n(t2.cogs.total)),
-      pnlVarianceLine('product_fees', 'Product Fees', n(t1.fees.total), n(t2.fees.total)),
-      pnlVarianceLine('gross_margin', 'Gross Margin', n(t1.gross_margin), n(t2.gross_margin)),
-      pnlVarianceLine('ppc_cost', 'Ad Spend (PPC)', n(t1.ppc_cost), n(t2.ppc_cost)),
-      pnlVarianceLine('product_contribution', 'Product Contribution', n(t1.product_contribution), n(t2.product_contribution)),
-      pnlVarianceLine('opex', 'OPEX', n(t1.opex.total), n(t2.opex.total)),
-      pnlVarianceLine('profit', 'Profit', n(t1.profit), n(t2.profit)),
+    const kpis = [
+      pnlKpi('net_revenue', 'Net Revenue', n(t1.net_revenue), n(t2.net_revenue)),
+      pnlKpi('gross_margin', 'Gross Margin', n(t1.gross_margin), n(t2.gross_margin)),
+      pnlKpi('ppc_cost', 'Ad Spend (PPC)', n(t1.ppc_cost), n(t2.ppc_cost), { direction: 'lower_better', forceAbs: true }),
+      pnlKpi('product_contribution', 'Product Contribution', n(t1.product_contribution), n(t2.product_contribution)),
+      pnlKpi('opex', 'OPEX', n(t1.opex.total), n(t2.opex.total), { direction: 'lower_better', forceAbs: true }),
+      pnlKpi('profit', 'Profit', n(t1.profit), n(t2.profit)),
     ];
-    for (const l of lines) {
-      l.delta_pct_of_revenue = pctOfRev(l.delta);
-      l.material = Math.abs(l.delta_pct_of_revenue) >= PNL_VARIANCE_REV_THRESHOLD_PCT;
-    }
-    const byKey = Object.fromEntries(lines.map(l => [l.key, l]));
+    const byKey = Object.fromEntries(kpis.map(l => [l.key, l]));
 
     const tacos1 = n(t1.net_revenue) !== 0 ? (Math.abs(n(t1.ppc_cost)) / n(t1.net_revenue) * 100) : 0;
-    const tacos2 = netRevenue2 !== 0 ? (Math.abs(n(t2.ppc_cost)) / netRevenue2 * 100) : 0;
-    const rateLines = [
+    const tacos2 = n(t2.net_revenue) !== 0 ? (Math.abs(n(t2.ppc_cost)) / n(t2.net_revenue) * 100) : 0;
+    const rateKpis = [
       { key: 'gross_margin_pct', label: 'Gross Margin %', unit: 'percent', direction: 'higher_better', s1: n(t1.margin_pct), s2: n(t2.margin_pct), delta: n(t2.margin_pct) - n(t1.margin_pct), insight: null },
       { key: 'tacos_pct', label: 'TACOS', unit: 'percent', direction: 'lower_better', s1: tacos1, s2: tacos2, delta: tacos2 - tacos1, insight: null },
     ];
-    for (const l of rateLines) l.material = Math.abs(l.delta) >= PNL_VARIANCE_PP_THRESHOLD;
+    for (const l of rateKpis) l.huge = Math.abs(l.delta) >= HUGE_PP_THRESHOLD;
 
-    // Net Revenue → dominant term of the revenue $ Price/Volume/Mix bridge (already the
-    // whole-business aggregate — every member summed, see computePvm's top-level `bridge`).
-    if (byKey.net_revenue.material) {
+    // Net Revenue → dominant term of the revenue $ Price/Volume/Mix bridge, then (if one or
+    // two ASINs explain most of that term) which ones — both already the whole-business
+    // aggregate / per-member breakdown computePvm returns (every member summed to the top).
+    if (byKey.net_revenue.huge) {
       const b = pvmRevenue.bridge;
       const dominant = ['price', 'volume', 'mix'].reduce((a, k) => Math.abs(b[k]) > Math.abs(b[a]) ? k : a, 'price');
       const down = b[dominant] < 0;
@@ -5239,12 +5250,20 @@ app.get('/api/pnl-variance', async (req, res) => {
         volume: down ? 'Falling unit volume is driving it — check demand/availability.' : 'Unit volume growth is driving it.',
         mix: 'A shift in product mix is driving it — check which SKUs gained or lost share.',
       }[dominant];
-      byKey.net_revenue.insight = { text, driver: dominant, amount: b[dominant] };
+      const dominantTotal = Math.abs(b[dominant]);
+      const ranked = [...pvmRevenue.members].sort((x, y) => Math.abs(y[dominant] || 0) - Math.abs(x[dominant] || 0));
+      const top = ranked[0];
+      const asins = (top && dominantTotal > 0 && Math.abs(top[dominant]) / dominantTotal >= ASIN_ATTRIBUTION_SHARE)
+        ? [{ asin: top.asin, sku: top.sku, product_name: top.product_name, image_url: top.image_url, metric_label: fmtMoneySigned(top[dominant]) }]
+        : [];
+      byKey.net_revenue.insight = { text, asins };
     }
 
-    // Gross Margin % → dominant term of the margin-% bridge (Price/Std COGS/Freight/
-    // Amazon Fees/FBA Fees/Mix), same aggregate decomposition PVM's page itself shows.
-    if (rateLines[0].material) {
+    // Gross Margin (£ and %) → dominant term of the margin-% bridge (Price/Std COGS/
+    // Freight/Amazon Fees/FBA Fees/Mix), same decomposition PVM's own page shows, then the
+    // ASIN whose own per-member driver explains most of it. Shared between both KPIs since
+    // they're the same story told in £ vs in points.
+    if (rateKpis[0].huge || byKey.gross_margin.huge) {
       const b = pvmMargin.margin_pct_bridge;
       const drivers = { price: b.price_effect, cogs: b.cogs_effect, freight: b.freight_effect, amz_fee: b.amz_fee_effect, fba_fee: b.fba_fee_effect, mix: b.mix_effect };
       const dominant = Object.keys(drivers).reduce((a, k) => Math.abs(drivers[k]) > Math.abs(drivers[a]) ? k : a);
@@ -5257,47 +5276,58 @@ app.get('/api/pnl-variance', async (req, res) => {
         fba_fee: down ? 'FBA fulfillment fees are the main drag.' : 'Lower FBA fees are the main driver.',
         mix: 'A shift in product mix is the main driver — check which SKUs gained or lost share.',
       }[dominant];
-      rateLines[0].insight = { text, driver: dominant, amount_pp: drivers[dominant] };
+      const memberField = { price: 'price_effect', cogs: 'cogs_effect', freight: 'freight_effect', amz_fee: 'amz_fee_effect', fba_fee: 'fba_fee_effect', mix: 'mix_effect_pct' }[dominant];
+      const dominantTotal = Math.abs(drivers[dominant]);
+      const ranked = [...pvmMargin.members].sort((x, y) => Math.abs(y[memberField] || 0) - Math.abs(x[memberField] || 0));
+      const top = ranked[0];
+      const asins = (top && dominantTotal > 0 && Math.abs(top[memberField]) / dominantTotal >= ASIN_ATTRIBUTION_SHARE)
+        ? [{ asin: top.asin, sku: top.sku, product_name: top.product_name, image_url: top.image_url, metric_label: fmtPpSigned(top[memberField]) }]
+        : [];
+      const insight = { text, asins };
+      rateKpis[0].insight = insight;
+      byKey.gross_margin.insight = insight;
     }
 
-    // TACOS → top SKUs by ad-spend increase (SKU/ASIN level — this account's Amazon Ads
-    // sync has no per-campaign dimension yet, only amazon_ppc_product_performance by SKU).
-    if (rateLines[1].material) {
+    // TACOS / Ad Spend → top SKUs by ad-spend increase, with each one's own ACOS (SKU/ASIN
+    // level — this account's Amazon Ads sync has no per-campaign dimension yet, only
+    // amazon_ppc_product_performance by SKU). Shared between both KPIs, same reasoning as
+    // the Gross Margin pair above.
+    if (rateKpis[1].huge || byKey.ppc_cost.huge) {
       const reportingCurrency = await getReportingCurrency();
       const [fx1, fx2] = await Promise.all([
         getPeriodRate('GBP', reportingCurrency, s1_from, s1_to),
         getPeriodRate('GBP', reportingCurrency, s2_from, s2_to),
       ]);
       const skuResult = await pool.query(`
-        SELECT p.sku, sp.asin, sp.product_name,
+        SELECT p.sku, sp.asin, sp.product_name, sp.image_url,
           SUM(CASE WHEN p.report_date BETWEEN $1 AND $2 THEN p.cost ELSE 0 END) AS cost1,
-          SUM(CASE WHEN p.report_date BETWEEN $1 AND $2 THEN p.sales_14d ELSE 0 END) AS sales1,
           SUM(CASE WHEN p.report_date BETWEEN $3 AND $4 THEN p.cost ELSE 0 END) AS cost2,
           SUM(CASE WHEN p.report_date BETWEEN $3 AND $4 THEN p.sales_14d ELSE 0 END) AS sales2
         FROM amazon_ppc_product_performance p
         LEFT JOIN sku_parameters sp ON sp.sku = p.sku
         WHERE p.report_date BETWEEN LEAST($1::date, $3::date) AND GREATEST($2::date, $4::date)
-        GROUP BY p.sku, sp.asin, sp.product_name
+        GROUP BY p.sku, sp.asin, sp.product_name, sp.image_url
       `, [s1_from, s1_to, s2_from, s2_to]);
       const movers = skuResult.rows.map(r => {
         const cost2 = n(r.cost2) * fx2, sales2 = n(r.sales2) * fx2;
+        const acos2 = sales2 > 0 ? (cost2 / sales2 * 100) : null;
         return {
-          sku: r.sku, asin: r.asin, product_name: r.product_name,
+          asin: r.asin, sku: r.sku, product_name: r.product_name, image_url: r.image_url,
           cost_delta: cost2 - (n(r.cost1) * fx1),
-          acos2: sales2 > 0 ? (cost2 / sales2 * 100) : null,
+          metric_label: acos2 !== null ? `ACOS ${acos2.toFixed(0)}%` : 'ACOS n/a',
         };
       }).filter(m => m.cost_delta > 0).sort((a, b) => b.cost_delta - a.cost_delta).slice(0, 2);
       if (movers.length > 0) {
-        const names = movers.map(m => `${m.product_name || m.sku}${m.acos2 !== null ? ` (ACOS ${m.acos2.toFixed(0)}%)` : ''}`).join(', ');
-        rateLines[1].insight = {
-          text: `Review ${movers.length > 1 ? 'these SKUs' : 'this SKU'} with rising ad spend: ${names}.`,
-          movers,
-        };
+        const text = `Ad spend rising fastest on ${movers.length > 1 ? 'these SKUs' : 'this SKU'}:`;
+        const insight = { text, asins: movers };
+        rateKpis[1].insight = insight;
+        byKey.ppc_cost.insight = insight;
       }
     }
 
     // OPEX → the single itemized account-fee or adjustment type with the largest swing.
-    if (byKey.opex.material) {
+    // Account-level, not product-level, so no ASIN to name here.
+    if (byKey.opex.huge) {
       const fees1 = t1.opex.other_fees.account_fees, fees2 = t2.opex.other_fees.account_fees;
       const adj1 = t1.opex.other_fees.adjustment_items, adj2 = t2.opex.other_fees.adjustment_items;
       const movers = [];
@@ -5306,10 +5336,7 @@ app.get('/api/pnl-variance', async (req, res) => {
       movers.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
       const top = movers[0];
       if (top && Math.abs(top.delta) > 0.01) {
-        byKey.opex.insight = {
-          text: `Driven by ${top.label} (${top.delta >= 0 ? '+' : '-'}${sym}${Math.abs(top.delta).toFixed(0)} vs comparison period).`,
-          driver: top.label, amount: top.delta,
-        };
+        byKey.opex.insight = { text: `Driven by ${top.label} (${fmtMoneySigned(top.delta)} vs comparison period).`, asins: [] };
       }
     }
 
@@ -5317,10 +5344,10 @@ app.get('/api/pnl-variance', async (req, res) => {
       scenario1: { from: s1_from, to: s1_to },
       scenario2: { from: s2_from, to: s2_to },
       currency_symbol: sym,
-      net_revenue_threshold_pct: PNL_VARIANCE_REV_THRESHOLD_PCT,
-      pp_threshold: PNL_VARIANCE_PP_THRESHOLD,
-      lines,
-      rate_lines: rateLines,
+      huge_pct_threshold: HUGE_PCT_THRESHOLD,
+      huge_pp_threshold: HUGE_PP_THRESHOLD,
+      kpis,
+      rate_kpis: rateKpis,
     });
   } catch (err) { console.error(err); res.status(500).json({ error: err.message }); }
 });

@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useApi } from '../hooks/useApi';
 import { useIsMobile } from '../hooks/useIsMobile';
 
@@ -50,7 +51,7 @@ const CHANNELS = [
   { id: 'shopify', label: 'Shopify' },
 ];
 
-// ─── Formatting — same conventions as PVM.js ──────────────────────────────────────────
+// ─── Formatting ────────────────────────────────────────────────────────────────────────
 const fmtMoney = (n, sym = '£') => {
   const v = parseFloat(n || 0);
   return (v < 0 ? '−' : '') + sym + Math.abs(v).toLocaleString('en-GB', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
@@ -59,15 +60,19 @@ const fmtSigned = (n, sym = '£') => {
   const v = parseFloat(n || 0);
   return (v < 0 ? '−' : '+') + sym + Math.abs(v).toLocaleString('en-GB', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
 };
-const fmtSignedPct = (n, suffix = 'pp') => {
+const fmtSignedPp = (n) => {
   const v = parseFloat(n || 0);
-  return (v < 0 ? '−' : '+') + Math.abs(v).toFixed(1) + suffix;
+  return (v < 0 ? '−' : '+') + Math.abs(v).toFixed(1) + 'pp';
+};
+const fmtSignedPct1 = (n) => {
+  const v = parseFloat(n || 0);
+  return (v < 0 ? '−' : '+') + Math.abs(v).toFixed(1);
 };
 const fmtPct1 = (n) => parseFloat(n || 0).toFixed(1) + '%';
 
 // Favorable/unfavorable, not up/down — a falling TACOS is good, a falling margin isn't.
-const isFavorable = (line) => line.direction === 'lower_better' ? line.delta <= 0 : line.delta >= 0;
-const lineColor = (line) => !line.material ? 'var(--muted)' : (isFavorable(line) ? 'var(--green)' : 'var(--red)');
+const isFavorable = (kpi) => kpi.direction === 'lower_better' ? kpi.delta <= 0 : kpi.delta >= 0;
+const kpiColor = (kpi, huge) => !huge ? 'var(--muted)' : (isFavorable(kpi) ? 'var(--green)' : 'var(--red)');
 
 const dateInput = { background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)', padding: '5px 8px', fontSize: 12, fontFamily: 'var(--mono)' };
 
@@ -112,69 +117,113 @@ function PeriodControls({ presetId, onPreset, periods, onEditDate, channel, onCh
   );
 }
 
-function Insight({ insight }) {
+// Same fast custom tooltip pattern as PVM.js (native `title` has a fixed ~1s OS delay) —
+// portalled to document.body so it can't get clipped by the board's own container.
+function AsinPopup({ tip }) {
+  if (!tip) return null;
+  return createPortal(
+    <div style={{
+      position: 'fixed', top: tip.top, left: tip.left, zIndex: 9999, maxWidth: 260,
+      background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 10,
+      padding: 10, display: 'flex', gap: 10, alignItems: 'center',
+      boxShadow: '0 4px 16px rgba(0,0,0,0.35)', pointerEvents: 'none',
+    }}>
+      <div style={{ width: 44, height: 44, flexShrink: 0, borderRadius: 7, overflow: 'hidden', background: 'var(--bg2)', border: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        {tip.image_url
+          ? <img src={tip.image_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+          : <span style={{ fontSize: 15, opacity: 0.2 }}>◉</span>}
+      </div>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tip.product_name || tip.asin || tip.sku}</div>
+        <div style={{ fontSize: 10, color: 'var(--muted)' }}>{tip.asin || tip.sku}</div>
+        {tip.metric_label && <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent2)', marginTop: 2 }}>{tip.metric_label}</div>}
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+function AsinChip({ a, onHover }) {
+  const ref = useRef(null);
+  return (
+    <span
+      ref={ref}
+      onMouseEnter={() => {
+        const r = ref.current.getBoundingClientRect();
+        onHover({ top: r.bottom + 6, left: r.left, ...a });
+      }}
+      onMouseLeave={() => onHover(null)}
+      style={{ fontWeight: 700, color: 'var(--text)', textDecoration: 'underline dotted', textUnderlineOffset: 3, cursor: 'help' }}
+    >
+      {a.product_name || a.sku || a.asin}
+    </span>
+  );
+}
+
+function Insight({ insight, onHoverAsin }) {
   if (!insight) return null;
   return (
     <div style={{
       marginTop: 6, fontSize: 12, color: 'var(--accent2)', background: 'var(--accent)10',
-      border: '1px solid var(--accent)30', borderRadius: 7, padding: '6px 10px', lineHeight: 1.4,
+      border: '1px solid var(--accent)30', borderRadius: 7, padding: '6px 10px', lineHeight: 1.5,
     }}>
-      {insight.text}
+      {insight.text}{insight.asins.length > 0 && ' '}
+      {insight.asins.map((a, i) => (
+        <React.Fragment key={a.asin || a.sku || i}>
+          <AsinChip a={a} onHover={onHoverAsin} /> ({a.metric_label}){i < insight.asins.length - 1 ? ', ' : ''}
+        </React.Fragment>
+      ))}
     </div>
   );
 }
 
-// A diverging bar centered on zero, scaled against the largest |%-of-revenue| move across
-// every £ line on the board — so a line's bar length is directly comparable to every other
-// line's, the same convention Zebra BI's own IBCS variance charts use.
-function VarianceRow({ line, maxAbsPct, sym }) {
-  const pct = line.delta_pct_of_revenue;
-  const halfWidthPct = Math.min(Math.abs(pct) / maxAbsPct, 1) * 50;
-  const color = lineColor(line);
-  const positive = pct >= 0;
+// One row of the board — a Zebra-BI-style PY/AC comparison: two thin value bars (PY, then
+// AC, on a scale shared across every KPI of the same unit so lengths are comparable), a
+// small diverging Δ bar, and a Δ% arrow indicator. Only "huge" KPIs (flagged server-side)
+// get colored instead of muted, and only they can carry a root-cause insight underneath.
+function KpiRow({ kpi, scale, onHoverAsin }) {
+  const isPct = kpi.unit === 'percent';
+  const valueMax = isPct ? 100 : scale.maxValue;
+  const deltaMax = isPct ? scale.maxPpDelta : scale.maxCurrencyDelta;
+  const barWidth = (v) => Math.min(Math.abs(v) / (valueMax || 1), 1) * 100;
+  const halfDeltaWidth = Math.min(Math.abs(kpi.delta) / (deltaMax || 1), 1) * 50;
+  const color = kpiColor(kpi, kpi.huge);
+  const positive = kpi.delta >= 0;
+  const deltaLabel = isPct ? fmtSignedPp(kpi.delta) : fmtSigned(kpi.delta, scale.sym);
+  const pctLabel = isPct ? null : fmtSignedPct1(kpi.delta_pct);
+  const arrow = kpi.delta === 0 ? '•' : (positive ? '▲' : '▼');
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
-      <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
-        <div style={{ width: 170, flexShrink: 0, fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{line.label}</div>
-        <div style={{ width: 170, flexShrink: 0, fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)' }}>
-          {fmtMoney(line.s1, sym)} → {fmtMoney(line.s2, sym)}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '9px 0', borderBottom: '1px solid var(--border)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ width: 150, flexShrink: 0, fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{kpi.label}</div>
+
+        <div style={{ width: 110, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ height: 6, borderRadius: 3, background: 'var(--bg2)', overflow: 'hidden' }}>
+            <div style={{ height: '100%', width: `${barWidth(kpi.s1)}%`, background: 'var(--border)' }} />
+          </div>
+          <div style={{ height: 6, borderRadius: 3, background: 'var(--bg2)', overflow: 'hidden' }}>
+            <div style={{ height: '100%', width: `${barWidth(kpi.s2)}%`, background: 'var(--muted)' }} />
+          </div>
         </div>
-        <div style={{ flex: 1, position: 'relative', height: 18, background: 'var(--bg2)', borderRadius: 4, overflow: 'hidden' }}>
+
+        <div style={{ width: 90, flexShrink: 0, position: 'relative', height: 16, background: 'var(--bg2)', borderRadius: 4, overflow: 'hidden' }}>
           <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--border)' }} />
           <div style={{
             position: 'absolute', top: 2, bottom: 2, borderRadius: 3, background: color,
-            opacity: line.material ? 0.85 : 0.35,
-            left: positive ? '50%' : `${50 - halfWidthPct}%`,
-            width: `${halfWidthPct}%`,
+            opacity: kpi.huge ? 0.9 : 0.35,
+            left: positive ? '50%' : `${50 - halfDeltaWidth}%`,
+            width: `${halfDeltaWidth}%`,
           }} />
         </div>
-        <div style={{ width: 150, flexShrink: 0, textAlign: 'right', fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color }}>
-          {fmtSigned(line.delta, sym)}
-        </div>
-        <div style={{ width: 90, flexShrink: 0, textAlign: 'right', fontSize: 11, fontFamily: 'var(--mono)', color: 'var(--muted)' }}>
-          {fmtSignedPct(line.delta_pct_of_revenue, '% NR')}
-        </div>
-      </div>
-      <Insight insight={line.insight} />
-    </div>
-  );
-}
+        <div style={{ width: 110, flexShrink: 0, fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color }}>{deltaLabel}</div>
 
-function RateCard({ line, sym }) {
-  const color = lineColor(line);
-  return (
-    <div style={{
-      background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 12, padding: '16px 18px',
-      display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minWidth: 220,
-      borderLeft: `3px solid ${line.material ? color : 'var(--border)'}`,
-    }}>
-      <div style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>{line.label}</div>
-      <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
-        <span style={{ fontSize: 24, fontWeight: 800, fontFamily: 'var(--mono)', color: 'var(--text)' }}>{fmtPct1(line.s2)}</span>
-        <span style={{ fontSize: 12, color: 'var(--muted)' }}>vs {fmtPct1(line.s1)}</span>
+        <div style={{ width: 60, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, fontFamily: 'var(--mono)', color }}>
+          <span>{arrow}</span>
+          {pctLabel && <span>{pctLabel}</span>}
+        </div>
       </div>
-      <div style={{ fontSize: 13, fontWeight: 700, fontFamily: 'var(--mono)', color }}>{fmtSignedPct(line.delta)}</div>
-      <Insight insight={line.insight} />
+      <Insight insight={kpi.insight} onHoverAsin={onHoverAsin} />
     </div>
   );
 }
@@ -184,6 +233,7 @@ export default function TestBoard() {
   const [presetId, setPresetId] = useState('lm');
   const [periods, setPeriods] = useState(() => PRESETS[0].build());
   const [channel, setChannel] = useState('all');
+  const [asinTip, setAsinTip] = useState(null);
 
   const onPreset = (p) => { setPresetId(p.id); setPeriods(p.build()); };
   const onEditDate = (which, field, value) => {
@@ -200,19 +250,37 @@ export default function TestBoard() {
   const { data, loading, error } = useApi('/api/pnl-variance', params);
   const sym = data?.currency_symbol || '£';
 
-  const maxAbsPct = useMemo(() => {
-    if (!data?.lines) return 1;
-    const m = Math.max(1, ...data.lines.map(l => Math.abs(l.delta_pct_of_revenue)));
-    return m;
+  // Interleaved so each rate sits right under the £ KPI it explains.
+  const rows = useMemo(() => {
+    if (!data) return [];
+    const byKey = Object.fromEntries(data.kpis.map(k => [k.key, k]));
+    const rateByKey = Object.fromEntries(data.rate_kpis.map(k => [k.key, k]));
+    return [
+      byKey.net_revenue,
+      byKey.gross_margin, rateByKey.gross_margin_pct,
+      byKey.ppc_cost, rateByKey.tacos_pct,
+      byKey.product_contribution,
+      byKey.opex,
+      byKey.profit,
+    ].filter(Boolean);
   }, [data]);
+
+  const scale = useMemo(() => {
+    if (!data) return { maxValue: 1, maxCurrencyDelta: 1, maxPpDelta: 1, sym };
+    const currencyKpis = data.kpis;
+    const maxValue = Math.max(1, ...currencyKpis.map(k => Math.max(Math.abs(k.s1), Math.abs(k.s2))));
+    const maxCurrencyDelta = Math.max(1, ...currencyKpis.map(k => Math.abs(k.delta)));
+    const maxPpDelta = Math.max(1, ...data.rate_kpis.map(k => Math.abs(k.delta)));
+    return { maxValue, maxCurrencyDelta, maxPpDelta, sym };
+  }, [data, sym]);
 
   return (
     <div style={{ padding: isMobile ? '16px' : '28px 32px', display: 'flex', flexDirection: 'column', gap: isMobile ? 18 : 24 }}>
       <div>
         <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>P&amp;L Variance</h1>
         <p style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
-          Every P&amp;L line vs a comparison period, as an absolute £ move and as a % of net revenue — plus, where the data exists to say why, what's driving the biggest swings.
-          A working first cut: insights only cover Net Revenue, Gross Margin %, TACOS and OPEX so far.
+          This business's key KPIs vs a comparison period — PY/current value bars, the Δ, and the Δ%.
+          Only a huge swing gets called out with its most likely cause; hover a named product for its picture.
         </p>
       </div>
 
@@ -222,16 +290,19 @@ export default function TestBoard() {
       {error && <div style={{ color: '#f87171', fontSize: 13 }}>{error}</div>}
 
       {!loading && !error && data && (
-        <>
-          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-            {data.rate_lines.map(l => <RateCard key={l.key} line={l} sym={sym} />)}
+        <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 12, padding: '4px 18px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 0 4px', borderBottom: '1px solid var(--border)' }}>
+            <div style={{ width: 150, flexShrink: 0 }} />
+            <div style={{ width: 110, flexShrink: 0, fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>PY · Current</div>
+            <div style={{ width: 90, flexShrink: 0, fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em', textAlign: 'center' }}>Δ</div>
+            <div style={{ width: 110, flexShrink: 0 }} />
+            <div style={{ width: 60, flexShrink: 0, fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Δ%</div>
           </div>
-
-          <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 12, padding: '6px 18px' }}>
-            {data.lines.map(l => <VarianceRow key={l.key} line={l} maxAbsPct={maxAbsPct} sym={sym} />)}
-          </div>
-        </>
+          {rows.map(kpi => <KpiRow key={kpi.key} kpi={kpi} scale={scale} onHoverAsin={setAsinTip} />)}
+        </div>
       )}
+
+      <AsinPopup tip={asinTip} />
     </div>
   );
 }
