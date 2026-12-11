@@ -5180,37 +5180,40 @@ app.get('/api/pvm', async (req, res) => {
 });
 
 // ─── P&L Variance board ─────────────────────────────────────────────────────────────────
-// Zebra-BI-style variance view (PY/AC value bars + a Δ bar + a Δ% indicator per line), but
-// over a short, simplified set of this business's own key KPIs rather than a full P&L
-// waterfall. Every KPI's value is normalized to a plain positive magnitude for display (a
-// cost going UP always means a longer bar/a positive Δ — favorable/unfavorable is carried
-// separately in `direction`, not in the sign), matching how the reference chart shows
-// "Product cost" growing as a positive delta colored unfavorable, not as a more-negative
-// number. Δ% is the classic variance % (Δ ÷ |PY|), not a %-of-revenue normalization — except
-// for Gross Margin, which shows its own margin-% POINT delta there instead (see
-// grossMarginKpi below), since "margin is up/down N points" is the figure that matters for
-// a rate, not "margin £ changed by a relative X%".
+// Zebra-BI-style variance bridge: Gross Sales → (−Promos, −Returns) → Net Revenue →
+// (−Std COGS, −Freight, −Listing Fees, −Fulfillment Fees) → Gross Margin →
+// (−Ad Spend, −Storage, −Storage Surcharge, −Other Fees) → Profit. Every line is a plain
+// positive magnitude (a cost going up always means a longer bar/a positive Δ —
+// favorable/unfavorable lives in `direction`, not the sign), matching how the reference
+// chart shows "Product cost" growing as a positive delta colored unfavorable rather than a
+// more-negative number. Net Revenue/Gross Margin/Profit are the subtotal rows (`is_subtotal`).
 //
-// No root-cause insight text yet — pulled out for now (alongside PVM's own margin-%
-// bridge) while a real reconciliation bug between this board's Gross Margin % and PVM's own
-// gets fixed; see grossMarginKpi's comment. Re-add once the base numbers are trusted again.
-const HUGE_PCT_THRESHOLD = 20; // £ KPIs: "huge" once |Δ| >= this % of the comparison period's value
-const HUGE_PP_THRESHOLD = 2.0; // rate KPIs (TACOS, and Gross Margin's point delta): "huge" once |Δ| >= this many points
+// Δ% means two different things depending on where a line sits, both intentional:
+// - Gross Sales → Net Revenue: the classic variance % (Δ ÷ |PY|) — "revenue grew 6.8%".
+// - Everything from COGS down to Profit: the POINT change in (value ÷ that period's own Net
+//   Revenue) — "Std COGS was 18% of revenue, now 21%, +3pt" — because that's what actually
+//   says something about margin accretion/dilution, not a relative change in the cost
+//   line's own prior size. Gross Margin's point delta here is the exact margin-% move
+//   (gross_margin ÷ net_sales), the same ratio PVM's margin_pct_bridge uses.
+//
+// No root-cause insight text yet (removed while a real PVM reconciliation bug was fixed —
+// see the git history of this endpoint); re-add once the base numbers have settled.
+const HUGE_PCT_THRESHOLD = 20; // relative-% lines: "huge" once |Δ| >= this % of the comparison period's value
+const HUGE_PP_THRESHOLD = 2.0; // point-% lines: "huge" once |Δ(% of revenue)| >= this many points
 
-// Every £ KPI is shown as a plain positive magnitude (Zebra BI convention) — `rawS1`/`rawS2`
-// are the signed values straight out of computePnl's totals; `forceAbs` flips the ones this
-// app stores as a signed outflow (ppc_cost, opex.total) so an increase always reads as the
-// bar getting longer, with `direction` alone carrying whether that's good or bad.
-function pnlKpi(key, label, rawS1, rawS2, { direction = 'higher_better', forceAbs = false } = {}) {
-  const s1 = forceAbs ? Math.abs(rawS1) : rawS1;
-  const s2 = forceAbs ? Math.abs(rawS2) : rawS2;
+function bridgeLine(key, label, s1, s2, { direction = 'higher_better', relative = false, netRevenue1, netRevenue2, isSubtotal = false } = {}) {
   const delta = s2 - s1;
   const delta_pct = s1 !== 0 ? (delta / Math.abs(s1) * 100) : null;
-  return {
-    key, label, unit: 'currency', direction, s1, s2, delta, delta_pct,
-    huge: delta_pct !== null && Math.abs(delta_pct) >= HUGE_PCT_THRESHOLD,
-    insight: null,
-  };
+  const row = { key, label, unit: 'currency', direction, s1, s2, delta, delta_pct, is_subtotal: isSubtotal, insight: null };
+  if (relative) {
+    row.huge = delta_pct !== null && Math.abs(delta_pct) >= HUGE_PCT_THRESHOLD;
+  } else {
+    const pct1 = netRevenue1 > 0 ? (s1 / netRevenue1 * 100) : 0;
+    const pct2 = netRevenue2 > 0 ? (s2 / netRevenue2 * 100) : 0;
+    row.delta_pp = pct2 - pct1;
+    row.huge = Math.abs(row.delta_pp) >= HUGE_PP_THRESHOLD;
+  }
+  return row;
 }
 
 app.get('/api/pnl-variance', async (req, res) => {
@@ -5226,46 +5229,58 @@ app.get('/api/pnl-variance', async (req, res) => {
     const t1 = pnl1.totals, t2 = pnl2.totals;
     const n = (v) => parseFloat(v || 0);
     const sym = pnl2.currency_symbol;
+    const netRevenue1 = n(t1.net_sales), netRevenue2 = n(t2.net_sales);
 
-    // Gross Margin — ONE line, not two. The bars/Δ are the £ gross margin; Δ% carries the
-    // margin-RATE point delta instead of a relative %. This rate must be gross_margin ÷
-    // net_sales (the same ratio PVM's margin_pct_bridge computes from pvmBaseRows) — NOT
-    // computePnl's own `margin_pct` field, which despite the name is Product Contribution
-    // margin (net of PPC spend, see buildPeriodRow). Using that field here was the
-    // reconciliation bug: this board was showing a different rate (and a different
-    // accretion/dilution) than PVM for the exact same two periods, because it was
-    // comparing Product Contribution % against PVM's Gross Margin %, not Gross Margin %
-    // against Gross Margin %.
-    const netSales1 = n(t1.net_sales), netSales2 = n(t2.net_sales);
-    const grossMargin1 = n(t1.gross_margin), grossMargin2 = n(t2.gross_margin);
-    const marginPct1 = netSales1 > 0 ? (grossMargin1 / netSales1 * 100) : 0;
-    const marginPct2 = netSales2 > 0 ? (grossMargin2 / netSales2 * 100) : 0;
-    const marginPctDelta = marginPct2 - marginPct1;
-    const gmDelta = grossMargin2 - grossMargin1;
-    const gmDeltaPct = grossMargin1 !== 0 ? (gmDelta / Math.abs(grossMargin1) * 100) : null;
-    const grossMarginKpi = {
-      key: 'gross_margin', label: 'Gross Margin', unit: 'currency', direction: 'higher_better',
-      s1: grossMargin1, s2: grossMargin2, delta: gmDelta, delta_pct: gmDeltaPct,
-      delta_pp: marginPctDelta, margin_pct_s1: marginPct1, margin_pct_s2: marginPct2,
-      huge: (gmDeltaPct !== null && Math.abs(gmDeltaPct) >= HUGE_PCT_THRESHOLD) || Math.abs(marginPctDelta) >= HUGE_PP_THRESHOLD,
-      insight: null,
-    };
+    // Std COGS bundles demurrage/quality/other in with the base unit cost (and nets the
+    // returns-COGS credit) — same "Standard" bucket PVM's own pvmBaseRows already uses,
+    // kept separate only from Freight, so the two lines sum exactly to cogs.total.
+    const stdCogs1 = n(t1.cogs.standard) + n(t1.cogs.demurrage) + n(t1.cogs.quality) + n(t1.cogs.other) + n(t1.cogs.returned);
+    const stdCogs2 = n(t2.cogs.standard) + n(t2.cogs.demurrage) + n(t2.cogs.quality) + n(t2.cogs.other) + n(t2.cogs.returned);
+    const freight1 = n(t1.cogs.freight), freight2 = n(t2.cogs.freight);
 
-    const kpis = [
-      pnlKpi('net_revenue', 'Net Revenue', n(t1.net_revenue), n(t2.net_revenue)),
-      grossMarginKpi,
-      pnlKpi('ppc_cost', 'Ad Spend (PPC)', n(t1.ppc_cost), n(t2.ppc_cost), { direction: 'lower_better', forceAbs: true }),
-      pnlKpi('product_contribution', 'Product Contribution', n(t1.product_contribution), n(t2.product_contribution)),
-      pnlKpi('opex', 'OPEX', n(t1.opex.total), n(t2.opex.total), { direction: 'lower_better', forceAbs: true }),
-      pnlKpi('profit', 'Profit', n(t1.profit), n(t2.profit)),
+    // Listing Fees = everything in Fees except fulfillment (referral/closing/digital
+    // services/giftwrap/shipping chargeback + their refund adjustments); Fulfillment Fees =
+    // FBA + MCF (see PVM.js's own fulfillmentFeeLabel for why it's channel-dependent) — the
+    // two sum exactly to fees.total.
+    const listingKeys = ['commission', 'commission_refunded', 'fixed_closing', 'variable_closing', 'digital_services', 'giftwrap', 'shipping_chargeback', 'refund_admin_fee'];
+    const sumFees = (t, keys) => keys.reduce((s, k) => s + n(t.fees[k]), 0);
+    const listingFees1 = sumFees(t1, listingKeys), listingFees2 = sumFees(t2, listingKeys);
+    const fulfillmentFees1 = n(t1.fees.fba_fulfillment) + n(t1.fees.mcf);
+    const fulfillmentFees2 = n(t2.fees.fba_fulfillment) + n(t2.fees.mcf);
+    const fulfillmentLabel = channel === 'amazon' ? 'FBA Fees' : channel === 'shopify' ? 'MCF Fees' : 'Fulfillment Fees';
+
+    // Storage / Storage Surcharge are pattern-matched from Amazon's own itemized fee_type
+    // strings (not hardcoded against a list we've confirmed against this account's real
+    // data) — Other Fees is a residual plug, not a third independent filter, so the three
+    // always sum exactly to OPEX regardless of whether "storage"/"surcharge" actually match
+    // anything here.
+    const isSurcharge = (k) => /surcharge/i.test(k);
+    const isStorage = (k) => /storage/i.test(k) && !isSurcharge(k);
+    const sumMatching = (accountFees, pred) => Object.entries(accountFees).reduce((s, [k, v]) => pred(k) ? s + n(v) : s, 0);
+    const storage1 = sumMatching(t1.opex.other_fees.account_fees, isStorage);
+    const storage2 = sumMatching(t2.opex.other_fees.account_fees, isStorage);
+    const surcharge1 = sumMatching(t1.opex.other_fees.account_fees, isSurcharge);
+    const surcharge2 = sumMatching(t2.opex.other_fees.account_fees, isSurcharge);
+    const otherOpex1 = n(t1.opex.total) - storage1 - surcharge1;
+    const otherOpex2 = n(t2.opex.total) - storage2 - surcharge2;
+
+    const abs = Math.abs;
+    const lines = [
+      bridgeLine('gross_sales', 'Gross Sales', abs(n(t1.gross_sales)), abs(n(t2.gross_sales)), { relative: true }),
+      bridgeLine('promos', 'Promos', abs(n(t1.total_discounts)), abs(n(t2.total_discounts)), { direction: 'lower_better', relative: true }),
+      bridgeLine('returns', 'Returns', abs(n(t1.total_refunded)), abs(n(t2.total_refunded)), { direction: 'lower_better', relative: true }),
+      bridgeLine('net_revenue', 'Net Revenue', netRevenue1, netRevenue2, { relative: true, isSubtotal: true }),
+      bridgeLine('std_cogs', 'Std COGS', abs(stdCogs1), abs(stdCogs2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('freight', 'Freight', abs(freight1), abs(freight2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('listing_fees', 'Listing Fees', abs(listingFees1), abs(listingFees2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('fulfillment_fees', fulfillmentLabel, abs(fulfillmentFees1), abs(fulfillmentFees2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('gross_margin', 'Gross Margin', n(t1.gross_margin), n(t2.gross_margin), { netRevenue1, netRevenue2, isSubtotal: true }),
+      bridgeLine('ppc_cost', 'Ad Spend', abs(n(t1.ppc_cost)), abs(n(t2.ppc_cost)), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('storage', 'Storage', abs(storage1), abs(storage2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('storage_surcharge', 'Storage Surcharge', abs(surcharge1), abs(surcharge2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('other_opex', 'Other Fees', abs(otherOpex1), abs(otherOpex2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('profit', 'Profit', n(t1.profit), n(t2.profit), { netRevenue1, netRevenue2, isSubtotal: true }),
     ];
-
-    const tacos1 = n(t1.net_revenue) !== 0 ? (Math.abs(n(t1.ppc_cost)) / n(t1.net_revenue) * 100) : 0;
-    const tacos2 = n(t2.net_revenue) !== 0 ? (Math.abs(n(t2.ppc_cost)) / n(t2.net_revenue) * 100) : 0;
-    const rateKpis = [
-      { key: 'tacos_pct', label: 'TACOS', unit: 'percent', direction: 'lower_better', s1: tacos1, s2: tacos2, delta: tacos2 - tacos1, insight: null },
-    ];
-    for (const l of rateKpis) l.huge = Math.abs(l.delta) >= HUGE_PP_THRESHOLD;
 
     res.json({
       scenario1: { from: s1_from, to: s1_to },
@@ -5273,8 +5288,7 @@ app.get('/api/pnl-variance', async (req, res) => {
       currency_symbol: sym,
       huge_pct_threshold: HUGE_PCT_THRESHOLD,
       huge_pp_threshold: HUGE_PP_THRESHOLD,
-      kpis,
-      rate_kpis: rateKpis,
+      lines,
     });
   } catch (err) { console.error(err); res.status(500).json({ error: err.message }); }
 });

@@ -96,14 +96,6 @@ const kpiColor = (kpi, huge) => !huge ? 'var(--muted)' : (isFavorable(kpi) ? 'va
 // Shared grid so the header row and every KPI row stay pixel-locked to each other.
 const ROW_GRID = '1fr 210px 190px 90px';
 
-// Named clusters instead of an accounting subtotal hierarchy — gives the board some
-// visual structure without "imitating P&L structure".
-const GROUPS = [
-  { title: 'Revenue & Margin', keys: ['net_revenue', 'gross_margin'] },
-  { title: 'Advertising', keys: ['ppc_cost', 'tacos_pct'] },
-  { title: 'Bottom Line', keys: ['product_contribution', 'opex', 'profit'] },
-];
-
 const dateInput = { background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)', padding: '5px 8px', fontSize: 12, fontFamily: 'var(--mono)' };
 const periodSelect = { background: 'var(--bg3)', border: '1px solid var(--accent)', borderRadius: 7, color: 'var(--accent2)', padding: '7px 10px', fontSize: 12, fontWeight: 600, fontFamily: 'var(--font)', cursor: 'pointer' };
 
@@ -244,16 +236,23 @@ function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
   const pctColor = !kpi.huge ? 'var(--muted)' : (pctFavorable ? 'var(--green)' : 'var(--red)');
   const pctArrow = pctValue === 0 ? '—' : (pctValue > 0 ? '▲' : '▼');
 
+  // Subtotal rows (Net Revenue, Gross Margin, Profit) get the bold/emphasized treatment
+  // the reference chart gives its own subtotal lines — everything else is a plain detail row.
+  const sub = kpi.is_subtotal;
+
   return (
-    <div style={{ padding: '8px 20px', borderBottom: isLast ? 'none' : '1px solid var(--border)' }}>
+    <div style={{
+      padding: '9px 20px', borderBottom: isLast ? 'none' : '1px solid var(--border)',
+      background: sub ? 'var(--bg2)' : 'transparent',
+    }}>
       <div style={{ display: 'grid', gridTemplateColumns: ROW_GRID, columnGap: 18, alignItems: 'center' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{kpi.label}</div>
+        <div style={{ fontSize: sub ? 14 : 13, fontWeight: sub ? 800 : 600, color: 'var(--text)' }}>{kpi.label}</div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, width: '100%' }}>
-          <div style={{ height: 7, borderRadius: 2, background: 'var(--bg2)', overflow: 'hidden' }}>
+          <div style={{ height: sub ? 8 : 7, borderRadius: 2, background: 'var(--bg2)', overflow: 'hidden' }}>
             <div style={{ height: '100%', width: `${barWidth(kpi.s1)}%`, borderRadius: 2, background: 'var(--border2)' }} />
           </div>
-          <div style={{ height: 7, borderRadius: 2, background: 'var(--bg2)', overflow: 'hidden' }}>
+          <div style={{ height: sub ? 8 : 7, borderRadius: 2, background: 'var(--bg2)', overflow: 'hidden' }}>
             <div style={{ height: '100%', width: `${barWidth(kpi.s2)}%`, borderRadius: 2, background: 'var(--text)' }} />
           </div>
         </div>
@@ -268,27 +267,15 @@ function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
               width: `${Math.max(halfDeltaWidth, kpi.delta === 0 ? 0 : 1.5)}%`,
             }} />
           </div>
-          <div style={{ width: 92, flexShrink: 0, textAlign: 'right', fontSize: 13, fontFamily: 'var(--mono)', fontWeight: 700, color }}>{deltaLabel}</div>
+          <div style={{ width: 92, flexShrink: 0, textAlign: 'right', fontSize: sub ? 14 : 13, fontFamily: 'var(--mono)', fontWeight: sub ? 800 : 700, color }}>{deltaLabel}</div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color: pctColor }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: sub ? 13 : 12, fontFamily: 'var(--mono)', fontWeight: 700, color: pctColor }}>
           <span style={{ fontSize: 9 }}>{pctArrow}</span>
           <span>{pctLabel}</span>
         </div>
       </div>
       <Insight insight={kpi.insight} onHoverAsin={onHoverAsin} />
-    </div>
-  );
-}
-
-function KpiGroup({ title, kpis, scale, onHoverAsin }) {
-  if (kpis.length === 0) return null;
-  return (
-    <div>
-      <div style={{ padding: '10px 20px 6px', fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--muted)' }}>
-        {title}
-      </div>
-      {kpis.map((kpi, i) => <KpiRow key={kpi.key} kpi={kpi} scale={scale} onHoverAsin={onHoverAsin} isLast={i === kpis.length - 1} />)}
     </div>
   );
 }
@@ -315,19 +302,13 @@ export default function TestBoard() {
   const { data, loading, error } = useApi('/api/pnl-variance', params);
   const sym = data?.currency_symbol || '£';
 
-  const groups = useMemo(() => {
-    if (!data) return [];
-    const byKey = Object.fromEntries([...data.kpis, ...data.rate_kpis].map(k => [k.key, k]));
-    return GROUPS.map(g => ({ title: g.title, kpis: g.keys.map(k => byKey[k]).filter(Boolean) }));
-  }, [data]);
-
+  // Every line is a £ bridge step from Gross Sales down to Profit, in server-given order —
+  // no clustering, same as the reference chart's own single flowing list.
   const scale = useMemo(() => {
     if (!data) return { maxValue: 1, maxCurrencyDelta: 1, maxPpDelta: 1, sym };
-    const currencyKpis = data.kpis;
-    const maxValue = Math.max(1, ...currencyKpis.map(k => Math.max(Math.abs(k.s1), Math.abs(k.s2))));
-    const maxCurrencyDelta = Math.max(1, ...currencyKpis.map(k => Math.abs(k.delta)));
-    const maxPpDelta = Math.max(1, ...data.rate_kpis.map(k => Math.abs(k.delta)));
-    return { maxValue, maxCurrencyDelta, maxPpDelta, sym };
+    const maxValue = Math.max(1, ...data.lines.map(k => Math.max(Math.abs(k.s1), Math.abs(k.s2))));
+    const maxCurrencyDelta = Math.max(1, ...data.lines.map(k => Math.abs(k.delta)));
+    return { maxValue, maxCurrencyDelta, maxPpDelta: 1, sym };
   }, [data, sym]);
 
   return (
@@ -335,8 +316,8 @@ export default function TestBoard() {
       <div>
         <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>P&amp;L Variance</h1>
         <p style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
-          This business's key KPIs vs a comparison period — PY/current value bars, the Δ, and the Δ%.
-          Only a huge swing gets called out with its most likely cause; hover a named product for its picture.
+          Gross Sales down to Profit vs a comparison period. Gross→Net Revenue shows the classic relative Δ%;
+          everything from COGS down shows the point change in its share of Net Revenue instead.
         </p>
       </div>
 
@@ -354,7 +335,7 @@ export default function TestBoard() {
               <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>Δ vs PY</div>
               <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700, textAlign: 'right' }}>Δ%</div>
             </div>
-            {groups.map(g => <KpiGroup key={g.title} title={g.title} kpis={g.kpis} scale={scale} onHoverAsin={setAsinTip} />)}
+            {data.lines.map((kpi, i) => <KpiRow key={kpi.key} kpi={kpi} scale={scale} onHoverAsin={setAsinTip} isLast={i === data.lines.length - 1} />)}
           </div>
         </div>
       )}
