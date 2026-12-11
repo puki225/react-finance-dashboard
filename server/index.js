@@ -5186,19 +5186,16 @@ app.get('/api/pvm', async (req, res) => {
 // cost going UP always means a longer bar/a positive Δ — favorable/unfavorable is carried
 // separately in `direction`, not in the sign), matching how the reference chart shows
 // "Product cost" growing as a positive delta colored unfavorable, not as a more-negative
-// number. Δ% is the classic variance % (Δ ÷ |PY|), not a %-of-revenue normalization.
+// number. Δ% is the classic variance % (Δ ÷ |PY|), not a %-of-revenue normalization — except
+// for Gross Margin, which shows its own margin-% POINT delta there instead (see
+// grossMarginKpi below), since "margin is up/down N points" is the figure that matters for
+// a rate, not "margin £ changed by a relative X%".
 //
-// Only a HUGE swing gets a root-cause insight (small noise stays a plain bar) — and where
-// the underlying driver is attributable to specific products, the insight names the ASIN(s)
-// most responsible (not just "price" or "a fee type"), for the client to render as a
-// hoverable chip with a product-image popup. Sourced from data this app already computes
-// elsewhere (the PVM Price/Volume/Mix and margin-% bridges' own per-member breakdown,
-// itemized OPEX fee/adjustment types, per-SKU ad spend) — never invented. A driver that
-// isn't concentrated in one or two ASINs (a diffuse mix shift across many SKUs) just keeps
-// the category-level text with no ASIN named, rather than pointing at a token contributor.
-const HUGE_PCT_THRESHOLD = 20; // £ KPIs: insight-eligible once |Δ| >= this % of the comparison period's value
-const HUGE_PP_THRESHOLD = 2.0; // rate KPIs (Margin%/TACOS): insight-eligible once |Δ| >= this many points
-const ASIN_ATTRIBUTION_SHARE = 0.10; // name an ASIN only if it explains >= this share of the dominant driver
+// No root-cause insight text yet — pulled out for now (alongside PVM's own margin-%
+// bridge) while a real reconciliation bug between this board's Gross Margin % and PVM's own
+// gets fixed; see grossMarginKpi's comment. Re-add once the base numbers are trusted again.
+const HUGE_PCT_THRESHOLD = 20; // £ KPIs: "huge" once |Δ| >= this % of the comparison period's value
+const HUGE_PP_THRESHOLD = 2.0; // rate KPIs (TACOS, and Gross Margin's point delta): "huge" once |Δ| >= this many points
 
 // Every £ KPI is shown as a plain positive magnitude (Zebra BI convention) — `rawS1`/`rawS2`
 // are the signed values straight out of computePnl's totals; `forceAbs` flips the ones this
@@ -5222,141 +5219,53 @@ app.get('/api/pnl-variance', async (req, res) => {
     return res.status(400).json({ error: 's1_from, s1_to, s2_from and s2_to are required' });
   }
   try {
-    const [pnl1, pnl2, pvmRevenue, pvmMargin] = await Promise.all([
+    const [pnl1, pnl2] = await Promise.all([
       computePnl({ from: s1_from, to: s1_to, channel }),
       computePnl({ from: s2_from, to: s2_to, channel }),
-      computePvm({ s1_from, s1_to, s2_from, s2_to, metric: 'revenue', level: 'asin', channel }),
-      computePvm({ s1_from, s1_to, s2_from, s2_to, metric: 'margin', level: 'asin', channel }),
     ]);
     const t1 = pnl1.totals, t2 = pnl2.totals;
     const n = (v) => parseFloat(v || 0);
     const sym = pnl2.currency_symbol;
-    const fmtMoneySigned = (v) => (v >= 0 ? '+' : '−') + sym + Math.round(Math.abs(v)).toLocaleString('en-GB');
-    const fmtPpSigned = (v) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1) + 'pp';
+
+    // Gross Margin — ONE line, not two. The bars/Δ are the £ gross margin; Δ% carries the
+    // margin-RATE point delta instead of a relative %. This rate must be gross_margin ÷
+    // net_sales (the same ratio PVM's margin_pct_bridge computes from pvmBaseRows) — NOT
+    // computePnl's own `margin_pct` field, which despite the name is Product Contribution
+    // margin (net of PPC spend, see buildPeriodRow). Using that field here was the
+    // reconciliation bug: this board was showing a different rate (and a different
+    // accretion/dilution) than PVM for the exact same two periods, because it was
+    // comparing Product Contribution % against PVM's Gross Margin %, not Gross Margin %
+    // against Gross Margin %.
+    const netSales1 = n(t1.net_sales), netSales2 = n(t2.net_sales);
+    const grossMargin1 = n(t1.gross_margin), grossMargin2 = n(t2.gross_margin);
+    const marginPct1 = netSales1 > 0 ? (grossMargin1 / netSales1 * 100) : 0;
+    const marginPct2 = netSales2 > 0 ? (grossMargin2 / netSales2 * 100) : 0;
+    const marginPctDelta = marginPct2 - marginPct1;
+    const gmDelta = grossMargin2 - grossMargin1;
+    const gmDeltaPct = grossMargin1 !== 0 ? (gmDelta / Math.abs(grossMargin1) * 100) : null;
+    const grossMarginKpi = {
+      key: 'gross_margin', label: 'Gross Margin', unit: 'currency', direction: 'higher_better',
+      s1: grossMargin1, s2: grossMargin2, delta: gmDelta, delta_pct: gmDeltaPct,
+      delta_pp: marginPctDelta, margin_pct_s1: marginPct1, margin_pct_s2: marginPct2,
+      huge: (gmDeltaPct !== null && Math.abs(gmDeltaPct) >= HUGE_PCT_THRESHOLD) || Math.abs(marginPctDelta) >= HUGE_PP_THRESHOLD,
+      insight: null,
+    };
 
     const kpis = [
       pnlKpi('net_revenue', 'Net Revenue', n(t1.net_revenue), n(t2.net_revenue)),
-      pnlKpi('gross_margin', 'Gross Margin', n(t1.gross_margin), n(t2.gross_margin)),
+      grossMarginKpi,
       pnlKpi('ppc_cost', 'Ad Spend (PPC)', n(t1.ppc_cost), n(t2.ppc_cost), { direction: 'lower_better', forceAbs: true }),
       pnlKpi('product_contribution', 'Product Contribution', n(t1.product_contribution), n(t2.product_contribution)),
       pnlKpi('opex', 'OPEX', n(t1.opex.total), n(t2.opex.total), { direction: 'lower_better', forceAbs: true }),
       pnlKpi('profit', 'Profit', n(t1.profit), n(t2.profit)),
     ];
-    const byKey = Object.fromEntries(kpis.map(l => [l.key, l]));
 
     const tacos1 = n(t1.net_revenue) !== 0 ? (Math.abs(n(t1.ppc_cost)) / n(t1.net_revenue) * 100) : 0;
     const tacos2 = n(t2.net_revenue) !== 0 ? (Math.abs(n(t2.ppc_cost)) / n(t2.net_revenue) * 100) : 0;
     const rateKpis = [
-      { key: 'gross_margin_pct', label: 'Gross Margin %', unit: 'percent', direction: 'higher_better', s1: n(t1.margin_pct), s2: n(t2.margin_pct), delta: n(t2.margin_pct) - n(t1.margin_pct), insight: null },
       { key: 'tacos_pct', label: 'TACOS', unit: 'percent', direction: 'lower_better', s1: tacos1, s2: tacos2, delta: tacos2 - tacos1, insight: null },
     ];
     for (const l of rateKpis) l.huge = Math.abs(l.delta) >= HUGE_PP_THRESHOLD;
-
-    // Net Revenue → dominant term of the revenue $ Price/Volume/Mix bridge, then (if one or
-    // two ASINs explain most of that term) which ones — both already the whole-business
-    // aggregate / per-member breakdown computePvm returns (every member summed to the top).
-    if (byKey.net_revenue.huge) {
-      const b = pvmRevenue.bridge;
-      const dominant = ['price', 'volume', 'mix'].reduce((a, k) => Math.abs(b[k]) > Math.abs(b[a]) ? k : a, 'price');
-      const down = b[dominant] < 0;
-      const text = {
-        price: down ? 'Price erosion is driving it — pay close attention to price.' : 'Price gains are driving it.',
-        volume: down ? 'Falling unit volume is driving it — check demand/availability.' : 'Unit volume growth is driving it.',
-        mix: 'A shift in product mix is driving it — check which SKUs gained or lost share.',
-      }[dominant];
-      const dominantTotal = Math.abs(b[dominant]);
-      const ranked = [...pvmRevenue.members].sort((x, y) => Math.abs(y[dominant] || 0) - Math.abs(x[dominant] || 0));
-      const top = ranked[0];
-      const asins = (top && dominantTotal > 0 && Math.abs(top[dominant]) / dominantTotal >= ASIN_ATTRIBUTION_SHARE)
-        ? [{ asin: top.asin, sku: top.sku, product_name: top.product_name, image_url: top.image_url, metric_label: fmtMoneySigned(top[dominant]) }]
-        : [];
-      byKey.net_revenue.insight = { text, asins };
-    }
-
-    // Gross Margin (£ and %) → dominant term of the margin-% bridge (Price/Std COGS/
-    // Freight/Amazon Fees/FBA Fees/Mix), same decomposition PVM's own page shows, then the
-    // ASIN whose own per-member driver explains most of it. Shared between both KPIs since
-    // they're the same story told in £ vs in points.
-    if (rateKpis[0].huge || byKey.gross_margin.huge) {
-      const b = pvmMargin.margin_pct_bridge;
-      const drivers = { price: b.price_effect, cogs: b.cogs_effect, freight: b.freight_effect, amz_fee: b.amz_fee_effect, fba_fee: b.fba_fee_effect, mix: b.mix_effect };
-      const dominant = Object.keys(drivers).reduce((a, k) => Math.abs(drivers[k]) > Math.abs(drivers[a]) ? k : a);
-      const down = drivers[dominant] < 0;
-      // "FBA Fees" is really fulfillment cost in general now (fee_fba sums real FBA fees on
-      // Amazon orders and MCF fees on Shopify orders fulfilled out of FBA inventory) — only
-      // the mixed/"All" channel view needs the umbrella term, same as PVM.js's own label.
-      const fulfillmentLabel = channel === 'amazon' ? 'FBA' : channel === 'shopify' ? 'MCF' : 'Fulfillment';
-      const text = {
-        price: down ? 'Price erosion driving it — pay close attention to price.' : 'Price gains driving it.',
-        cogs: down ? 'Std COGS inflation is the main drag — review supplier/unit costs.' : 'Std COGS improvement is the main driver.',
-        freight: down ? 'Inbound freight cost is the main drag.' : 'Lower freight cost is the main driver.',
-        amz_fee: down ? 'Amazon referral/closing fees are the main drag.' : 'Lower Amazon fees are the main driver.',
-        fba_fee: down ? `${fulfillmentLabel} fees are the main drag.` : `Lower ${fulfillmentLabel} fees are the main driver.`,
-        mix: 'A shift in product mix is the main driver — check which SKUs gained or lost share.',
-      }[dominant];
-      const memberField = { price: 'price_effect', cogs: 'cogs_effect', freight: 'freight_effect', amz_fee: 'amz_fee_effect', fba_fee: 'fba_fee_effect', mix: 'mix_effect_pct' }[dominant];
-      const dominantTotal = Math.abs(drivers[dominant]);
-      const ranked = [...pvmMargin.members].sort((x, y) => Math.abs(y[memberField] || 0) - Math.abs(x[memberField] || 0));
-      const top = ranked[0];
-      const asins = (top && dominantTotal > 0 && Math.abs(top[memberField]) / dominantTotal >= ASIN_ATTRIBUTION_SHARE)
-        ? [{ asin: top.asin, sku: top.sku, product_name: top.product_name, image_url: top.image_url, metric_label: fmtPpSigned(top[memberField]) }]
-        : [];
-      const insight = { text, asins };
-      rateKpis[0].insight = insight;
-      byKey.gross_margin.insight = insight;
-    }
-
-    // TACOS / Ad Spend → top SKUs by ad-spend increase, with each one's own ACOS (SKU/ASIN
-    // level — this account's Amazon Ads sync has no per-campaign dimension yet, only
-    // amazon_ppc_product_performance by SKU). Shared between both KPIs, same reasoning as
-    // the Gross Margin pair above.
-    if (rateKpis[1].huge || byKey.ppc_cost.huge) {
-      const reportingCurrency = await getReportingCurrency();
-      const [fx1, fx2] = await Promise.all([
-        getPeriodRate('GBP', reportingCurrency, s1_from, s1_to),
-        getPeriodRate('GBP', reportingCurrency, s2_from, s2_to),
-      ]);
-      const skuResult = await pool.query(`
-        SELECT p.sku, sp.asin, sp.product_name, sp.image_url,
-          SUM(CASE WHEN p.report_date BETWEEN $1 AND $2 THEN p.cost ELSE 0 END) AS cost1,
-          SUM(CASE WHEN p.report_date BETWEEN $3 AND $4 THEN p.cost ELSE 0 END) AS cost2,
-          SUM(CASE WHEN p.report_date BETWEEN $3 AND $4 THEN p.sales_14d ELSE 0 END) AS sales2
-        FROM amazon_ppc_product_performance p
-        LEFT JOIN sku_parameters sp ON sp.sku = p.sku
-        WHERE p.report_date BETWEEN LEAST($1::date, $3::date) AND GREATEST($2::date, $4::date)
-        GROUP BY p.sku, sp.asin, sp.product_name, sp.image_url
-      `, [s1_from, s1_to, s2_from, s2_to]);
-      const movers = skuResult.rows.map(r => {
-        const cost2 = n(r.cost2) * fx2, sales2 = n(r.sales2) * fx2;
-        const acos2 = sales2 > 0 ? (cost2 / sales2 * 100) : null;
-        return {
-          asin: r.asin, sku: r.sku, product_name: r.product_name, image_url: r.image_url,
-          cost_delta: cost2 - (n(r.cost1) * fx1),
-          metric_label: acos2 !== null ? `ACOS ${acos2.toFixed(0)}%` : 'ACOS n/a',
-        };
-      }).filter(m => m.cost_delta > 0).sort((a, b) => b.cost_delta - a.cost_delta).slice(0, 2);
-      if (movers.length > 0) {
-        const text = `Ad spend rising fastest on ${movers.length > 1 ? 'these SKUs' : 'this SKU'}:`;
-        const insight = { text, asins: movers };
-        rateKpis[1].insight = insight;
-        byKey.ppc_cost.insight = insight;
-      }
-    }
-
-    // OPEX → the single itemized account-fee or adjustment type with the largest swing.
-    // Account-level, not product-level, so no ASIN to name here.
-    if (byKey.opex.huge) {
-      const fees1 = t1.opex.other_fees.account_fees, fees2 = t2.opex.other_fees.account_fees;
-      const adj1 = t1.opex.other_fees.adjustment_items, adj2 = t2.opex.other_fees.adjustment_items;
-      const movers = [];
-      for (const k of new Set([...Object.keys(fees1), ...Object.keys(fees2)])) movers.push({ label: k, delta: n(fees2[k]) - n(fees1[k]) });
-      for (const k of new Set([...Object.keys(adj1), ...Object.keys(adj2)])) movers.push({ label: k, delta: n(adj2[k]) - n(adj1[k]) });
-      movers.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
-      const top = movers[0];
-      if (top && Math.abs(top.delta) > 0.01) {
-        byKey.opex.insight = { text: `Driven by ${top.label} (${fmtMoneySigned(top.delta)} vs comparison period).`, asins: [] };
-      }
-    }
 
     res.json({
       scenario1: { from: s1_from, to: s1_to },

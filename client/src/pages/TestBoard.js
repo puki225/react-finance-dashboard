@@ -99,7 +99,7 @@ const ROW_GRID = '1fr 210px 190px 90px';
 // Named clusters instead of an accounting subtotal hierarchy — gives the board some
 // visual structure without "imitating P&L structure".
 const GROUPS = [
-  { title: 'Revenue & Margin', keys: ['net_revenue', 'gross_margin', 'gross_margin_pct'] },
+  { title: 'Revenue & Margin', keys: ['net_revenue', 'gross_margin'] },
   { title: 'Advertising', keys: ['ppc_cost', 'tacos_pct'] },
   { title: 'Bottom Line', keys: ['product_contribution', 'opex', 'profit'] },
 ];
@@ -231,13 +231,18 @@ function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
   const color = kpiColor(kpi, kpi.huge);
   const positive = kpi.delta >= 0;
   const deltaLabel = isPct ? fmtSignedPp(kpi.delta) : fmtSigned(kpi.delta, scale.sym);
-  // Δ% is always "how big a relative move was this vs its own PY value" — for a £ KPI
-  // that's the obvious reading; for a rate KPI (Margin%/TACOS) it answers a different
-  // question from the point delta already shown in the Δ column (e.g. a margin that fell
-  // 10pp off a 40% base fell by a quarter, relatively), so it's never just a duplicate.
-  const relPct = kpi.delta_pct !== undefined ? kpi.delta_pct : (kpi.s1 !== 0 ? (kpi.delta / Math.abs(kpi.s1) * 100) : null);
-  const pctLabel = relPct !== null ? fmtSignedPct1(relPct) : '—';
-  const arrow = kpi.delta === 0 ? '—' : (positive ? '▲' : '▼');
+  // Δ% is normally "how big a relative move was this vs its own PY value". Gross Margin is
+  // the one KPI that overrides it with `delta_pp` instead — its own margin-RATE point delta
+  // (e.g. "margin is down 2 points"), which is what actually matters for a rate and is a
+  // genuinely different number from the £ relative change already answered by the Δ column,
+  // not a duplicate of it. That override gets its own color/arrow since margin £ and margin
+  // rate can in principle move in different directions (e.g. up on volume, down on rate).
+  const hasPpOverride = kpi.delta_pp !== undefined;
+  const pctValue = hasPpOverride ? kpi.delta_pp : (kpi.delta_pct !== undefined ? kpi.delta_pct : (kpi.s1 !== 0 ? (kpi.delta / Math.abs(kpi.s1) * 100) : null));
+  const pctLabel = pctValue !== null ? (hasPpOverride ? fmtSignedPp(pctValue) : fmtSignedPct1(pctValue)) : '—';
+  const pctFavorable = hasPpOverride ? (kpi.direction === 'lower_better' ? pctValue <= 0 : pctValue >= 0) : isFavorable(kpi);
+  const pctColor = !kpi.huge ? 'var(--muted)' : (pctFavorable ? 'var(--green)' : 'var(--red)');
+  const pctArrow = pctValue === 0 ? '—' : (pctValue > 0 ? '▲' : '▼');
 
   return (
     <div style={{ padding: '8px 20px', borderBottom: isLast ? 'none' : '1px solid var(--border)' }}>
@@ -266,8 +271,8 @@ function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
           <div style={{ width: 92, flexShrink: 0, textAlign: 'right', fontSize: 13, fontFamily: 'var(--mono)', fontWeight: 700, color }}>{deltaLabel}</div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color }}>
-          <span style={{ fontSize: 9 }}>{arrow}</span>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color: pctColor }}>
+          <span style={{ fontSize: 9 }}>{pctArrow}</span>
           <span>{pctLabel}</span>
         </div>
       </div>
