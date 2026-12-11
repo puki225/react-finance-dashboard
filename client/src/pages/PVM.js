@@ -155,6 +155,11 @@ const fmtSignedPct = (n) => {
   const v = parseFloat(n || 0);
   return (v < 0 ? '−' : '+') + Math.abs(v).toFixed(2) + 'pp';
 };
+// The driver formerly labeled "FBA Fees" is really fulfillment cost in general — the server's
+// fee_fba now sums real FBA fulfillment fees (Amazon orders) and MCF fees (Shopify orders
+// fulfilled out of FBA inventory). Amazon-only selections are still purely FBA, Shopify-only
+// selections are purely MCF, so only the mixed/"All" view needs the umbrella term.
+const fulfillmentFeeLabel = (channel) => channel === 'amazon' ? 'FBA Fees' : channel === 'shopify' ? 'MCF Fees' : 'Fulfillment Fees';
 // A margin RATE always has to come from summed revenue and summed profit — averaging
 // the child rows' own rates would weight a £5 variant the same as a £5,000 one — so
 // every rate shown in the table (child, parent group, or total) is derived here.
@@ -284,7 +289,7 @@ function BridgeChart({ bars, isMobile }) {
 // showMarginDrivers (Margin's £ view) explodes Price into the same Std COGS/Freight/
 // Amazon Fees/FBA Fees drivers the % bridge already shows, just left in £ — mirrors
 // the table below exactly.
-function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDrivers }) {
+function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDrivers, channel }) {
   const c1 = s1.value;
   let c = c1;
   const driverBars = [];
@@ -294,7 +299,7 @@ function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDri
       ['Std COGS', 'unit cost of goods', bridge.price_cogs],
       ['Freight', 'inbound freight/unit', bridge.price_freight],
       ['Amazon Fees', 'referral + closing fees', bridge.price_amz_fee],
-      ['FBA Fees', 'fulfillment fee/unit', bridge.price_fba_fee],
+      [fulfillmentFeeLabel(channel), 'fulfillment fee/unit', bridge.price_fba_fee],
     ];
     for (const [label, sub, value] of steps) {
       const start = c; c += value;
@@ -344,7 +349,7 @@ function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDri
 // doesn't move a ratio at all. What used to be one lumped "Rate" bar is exploded into
 // its 5 underlying drivers (they telescope exactly to the old Rate figure — see the
 // server's /api/pvm margin_pct_bridge comment for the derivation); Mix is unchanged.
-function MarginPctWaterfall({ pctBridge, s1, s2, isMobile }) {
+function MarginPctWaterfall({ pctBridge, s1, s2, isMobile, channel }) {
   const c1 = pctBridge.scenario1_pct;
   const c2 = c1 + pctBridge.price_effect;
   const c3 = c2 + pctBridge.cogs_effect;
@@ -359,7 +364,7 @@ function MarginPctWaterfall({ pctBridge, s1, s2, isMobile }) {
     { label: 'Std COGS', sub: 'unit cost of goods', start: c2, end: c3, kind: 'effect', value: pctBridge.cogs_effect, display: fmtSignedPct(pctBridge.cogs_effect) },
     { label: 'Freight', sub: 'inbound freight/unit', start: c3, end: c4, kind: 'effect', value: pctBridge.freight_effect, display: fmtSignedPct(pctBridge.freight_effect) },
     { label: 'Amazon Fees', sub: 'referral + closing fees', start: c4, end: c5, kind: 'effect', value: pctBridge.amz_fee_effect, display: fmtSignedPct(pctBridge.amz_fee_effect) },
-    { label: 'FBA Fees', sub: 'fulfillment fee/unit', start: c5, end: c6, kind: 'effect', value: pctBridge.fba_fee_effect, display: fmtSignedPct(pctBridge.fba_fee_effect) },
+    { label: fulfillmentFeeLabel(channel), sub: 'fulfillment fee/unit', start: c5, end: c6, kind: 'effect', value: pctBridge.fba_fee_effect, display: fmtSignedPct(pctBridge.fba_fee_effect) },
     { label: 'Mix', sub: 'balancing figure', start: c6, end: c7, kind: 'effect', value: pctBridge.mix_effect, display: fmtSignedPct(pctBridge.mix_effect) },
     { label: 'Scenario 2', sub: `${s2.from} → ${s2.to}`, start: 0, end: pctBridge.scenario2_pct, kind: 'total', display: fmtPct(pctBridge.scenario2_pct) },
   ];
@@ -901,8 +906,8 @@ export default function PVM() {
               </span>
             </div>
             {canShowPct
-              ? <MarginPctWaterfall pctBridge={data.margin_pct_bridge} s1={data.scenario1} s2={data.scenario2} isMobile={isMobile} />
-              : <Waterfall bridge={effective.bridge} s1={effective.scenario1} s2={effective.scenario2} sym={sym} isMobile={isMobile} showPctOfBase={metric === 'revenue'} showMarginDrivers={showMarginDrivers} />}
+              ? <MarginPctWaterfall pctBridge={data.margin_pct_bridge} s1={data.scenario1} s2={data.scenario2} isMobile={isMobile} channel={channel} />
+              : <Waterfall bridge={effective.bridge} s1={effective.scenario1} s2={effective.scenario2} sym={sym} isMobile={isMobile} showPctOfBase={metric === 'revenue'} showMarginDrivers={showMarginDrivers} channel={channel} />}
           </div>
 
           {/* Breakdown table */}
@@ -929,7 +934,7 @@ export default function PVM() {
                       { label: 'Std COGS', key: 'cogs_effect' },
                       { label: 'Freight', key: 'freight_effect' },
                       { label: 'Amazon Fees', key: 'amz_fee_effect' },
-                      { label: 'FBA Fees', key: 'fba_fee_effect' },
+                      { label: fulfillmentFeeLabel(channel), key: 'fba_fee_effect' },
                       { label: 'Mix', key: 'mix_effect_pct' },
                       { label: 'Δ Total', key: 'delta_pct' },
                     ] : [
@@ -947,7 +952,7 @@ export default function PVM() {
                         { label: 'Std COGS', key: 'price_cogs' },
                         { label: 'Freight', key: 'price_freight' },
                         { label: 'Amazon Fees', key: 'price_amz_fee' },
-                        { label: 'FBA Fees', key: 'price_fba_fee' },
+                        { label: fulfillmentFeeLabel(channel), key: 'price_fba_fee' },
                       ] : []),
                       { label: 'Volume', key: 'volume' },
                       { label: 'Mix', key: 'mix' },
