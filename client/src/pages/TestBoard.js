@@ -38,12 +38,31 @@ function lastNWeeks(weeks) {
   const to = iso(new Date(Date.now() - 86400000));
   return { from: addDays(to, -(weeks * 7) + 1), to };
 }
+// Ends yesterday, same reasoning as lastNWeeks above — today is partial and would
+// understate the latest period. "This Month"/"This Quarter" and "MTD"/"QTD" are the same
+// calculation (there's no "project forward" concept here) — both are offered since people
+// reach for either name.
+const yesterday = () => iso(new Date(Date.now() - 86400000));
+const ymd = (s) => { const [y, m, d] = s.split('-').map(Number); return { y, m, d }; };
+const toDateRange = (startOf) => { const to = yesterday(); return { from: startOf(to), to }; };
+const mtdStart = (to) => { const { y, m } = ymd(to); return `${y}-${pad2(m)}-01`; };
+const qtdStart = (to) => { const { y, m } = ymd(to); const q0 = Math.floor((m - 1) / 3); return `${y}-${pad2(q0 * 3 + 1)}-01`; };
+const ytdStart = (to) => `${ymd(to).y}-01-01`;
 
-const PRESETS = [
-  { id: 'lm', label: 'Last Month vs PY', build: () => { const s2 = lastCompleteMonth(); return { s1: shiftCalendarYear(s2), s2 }; } },
-  { id: 'lq', label: 'Last Quarter vs PY', build: () => { const s2 = lastCompleteQuarter(); return { s1: shiftCalendarYear(s2), s2 }; } },
-  { id: 'l12w', label: 'L12W vs PY', build: () => { const s2 = lastNWeeks(12); return { s1: { from: addDays(s2.from, -WEEK_SHIFT_DAYS), to: addDays(s2.to, -WEEK_SHIFT_DAYS) }, s2 }; } },
+const CALENDAR_PRESETS = [
+  { id: 'mtd', label: 'MTD', build: () => { const s2 = toDateRange(mtdStart); return { s1: shiftCalendarYear(s2), s2 }; } },
+  { id: 'qtd', label: 'QTD', build: () => { const s2 = toDateRange(qtdStart); return { s1: shiftCalendarYear(s2), s2 }; } },
+  { id: 'ytd', label: 'YTD', build: () => { const s2 = toDateRange(ytdStart); return { s1: shiftCalendarYear(s2), s2 }; } },
+  { id: 'this_month', label: 'This Month', build: () => { const s2 = toDateRange(mtdStart); return { s1: shiftCalendarYear(s2), s2 }; } },
+  { id: 'this_quarter', label: 'This Quarter', build: () => { const s2 = toDateRange(qtdStart); return { s1: shiftCalendarYear(s2), s2 }; } },
+  { id: 'lm', label: 'Last Month', build: () => { const s2 = lastCompleteMonth(); return { s1: shiftCalendarYear(s2), s2 }; } },
+  { id: 'lq', label: 'Last Quarter', build: () => { const s2 = lastCompleteQuarter(); return { s1: shiftCalendarYear(s2), s2 }; } },
 ];
+const ROLLING_PRESETS = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3].map(w => ({
+  id: `l${w}w`, label: `L${w}W`,
+  build: () => { const s2 = lastNWeeks(w); return { s1: { from: addDays(s2.from, -WEEK_SHIFT_DAYS), to: addDays(s2.to, -WEEK_SHIFT_DAYS) }, s2 }; },
+}));
+const PRESETS = [...CALENDAR_PRESETS, ...ROLLING_PRESETS];
 
 const CHANNELS = [
   { id: 'all', label: 'All' },
@@ -86,20 +105,24 @@ const GROUPS = [
 ];
 
 const dateInput = { background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)', padding: '5px 8px', fontSize: 12, fontFamily: 'var(--mono)' };
+const periodSelect = { background: 'var(--bg3)', border: '1px solid var(--accent)', borderRadius: 7, color: 'var(--accent2)', padding: '7px 10px', fontSize: 12, fontWeight: 600, fontFamily: 'var(--font)', cursor: 'pointer' };
 
 function PeriodControls({ presetId, onPreset, periods, onEditDate, channel, onChannel, isMobile }) {
   return (
     <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 14, alignItems: isMobile ? 'stretch' : 'center', flexWrap: 'wrap' }}>
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        {PRESETS.map(p => (
-          <button key={p.id} onClick={() => onPreset(p)} style={{
-            padding: '6px 12px', borderRadius: 7, fontSize: 12, fontWeight: 600, cursor: 'pointer',
-            border: `1px solid ${presetId === p.id ? 'var(--accent)' : 'var(--border)'}`,
-            background: presetId === p.id ? 'var(--accent)20' : 'var(--bg3)',
-            color: presetId === p.id ? 'var(--accent2)' : 'var(--muted)',
-          }}>{p.label}</button>
-        ))}
-      </div>
+      <select
+        value={presetId || ''}
+        onChange={e => { const p = PRESETS.find(x => x.id === e.target.value); if (p) onPreset(p); }}
+        style={periodSelect}
+      >
+        {!presetId && <option value="" disabled>Custom range</option>}
+        <optgroup label="Calendar">
+          {CALENDAR_PRESETS.map(p => <option key={p.id} value={p.id}>{p.label} vs PY</option>)}
+        </optgroup>
+        <optgroup label="Rolling">
+          {ROLLING_PRESETS.map(p => <option key={p.id} value={p.id}>{p.label} vs PY</option>)}
+        </optgroup>
+      </select>
       <div style={{ display: 'flex', gap: 6 }}>
         {CHANNELS.map(c => (
           <button key={c.id} onClick={() => onChannel(c.id)} style={{
@@ -171,16 +194,16 @@ function AsinChip({ a, onHover }) {
   );
 }
 
+// Plain indented note, not a boxed callout — this is our own addition on top of the
+// chart, not part of the Zebra BI chart itself, so it stays visually quiet.
 function Insight({ insight, onHoverAsin }) {
   if (!insight) return null;
   return (
     <div style={{
-      marginTop: 10, fontSize: 12.5, color: 'var(--accent2)', background: 'var(--accent)12',
-      border: '1px solid var(--accent)30', borderRadius: 8, padding: '9px 12px', lineHeight: 1.55,
-      display: 'flex', gap: 7,
+      marginTop: 4, paddingLeft: 2, borderLeft: '2px solid var(--accent)',
+      fontSize: 12, color: 'var(--muted)', lineHeight: 1.5,
     }}>
-      <span style={{ flexShrink: 0 }}>💡</span>
-      <span>
+      <span style={{ paddingLeft: 8 }}>
         {insight.text}{insight.asins.length > 0 && ' '}
         {insight.asins.map((a, i) => (
           <React.Fragment key={a.asin || a.sku || i}>
@@ -192,10 +215,11 @@ function Insight({ insight, onHoverAsin }) {
   );
 }
 
-// One row of the board — a Zebra-BI-style PY/AC comparison: two value bars (PY outlined,
-// AC solid, on a scale shared across every KPI of the same unit so lengths are comparable),
-// a diverging Δ bar with its value, and a Δ% arrow. Only "huge" KPIs (flagged server-side)
-// get colored instead of muted, and only they can carry a root-cause insight underneath.
+// One row of the board — a Zebra-BI-style PY/AC comparison: two flat, neutral value bars
+// (length is the only signal — PY and AC are never color-coded against each other, same
+// as the reference chart) on a scale shared across every KPI of the same unit, a diverging
+// Δ bar with its value, and a Δ%. Only "huge" KPIs (flagged server-side) get colored
+// instead of muted, and only they can carry a root-cause note underneath.
 function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
   const isPct = kpi.unit === 'percent';
   const valueMax = isPct ? 100 : scale.maxValue;
@@ -213,50 +237,37 @@ function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
   // 10pp off a 40% base fell by a quarter, relatively), so it's never just a duplicate.
   const relPct = kpi.delta_pct !== undefined ? kpi.delta_pct : (kpi.s1 !== 0 ? (kpi.delta / Math.abs(kpi.s1) * 100) : null);
   const pctLabel = relPct !== null ? fmtSignedPct1(relPct) : '—';
-  const valueLabel = isPct ? fmtPct1 : (v) => fmtMoney(v, scale.sym);
   const arrow = kpi.delta === 0 ? '—' : (positive ? '▲' : '▼');
 
   return (
-    <div style={{ padding: '14px 20px', borderBottom: isLast ? 'none' : '1px solid var(--border)', transition: 'background 0.12s' }}>
+    <div style={{ padding: '8px 20px', borderBottom: isLast ? 'none' : '1px solid var(--border)' }}>
       <div style={{ display: 'grid', gridTemplateColumns: ROW_GRID, columnGap: 18, alignItems: 'center' }}>
-        <div>
-          <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--text)', letterSpacing: '-0.01em' }}>{kpi.label}</div>
-          <div style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)', marginTop: 2 }}>
-            {valueLabel(kpi.s1)} <span style={{ opacity: 0.5 }}>→</span> {valueLabel(kpi.s2)}
-          </div>
-        </div>
+        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{kpi.label}</div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, justifySelf: 'start', width: '100%' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ width: 20, fontSize: 9, color: 'var(--muted)', fontWeight: 700 }}>PY</span>
-            <div style={{ flex: 1, height: 9, borderRadius: 5, background: 'var(--bg2)', overflow: 'hidden' }}>
-              <div style={{ height: '100%', width: `${barWidth(kpi.s1)}%`, borderRadius: 5, background: 'var(--border2)' }} />
-            </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, width: '100%' }}>
+          <div style={{ height: 7, borderRadius: 2, background: 'var(--bg2)', overflow: 'hidden' }}>
+            <div style={{ height: '100%', width: `${barWidth(kpi.s1)}%`, borderRadius: 2, background: 'var(--border2)' }} />
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ width: 20, fontSize: 9, color: 'var(--accent2)', fontWeight: 700 }}>AC</span>
-            <div style={{ flex: 1, height: 9, borderRadius: 5, background: 'var(--bg2)', overflow: 'hidden' }}>
-              <div style={{ height: '100%', width: `${barWidth(kpi.s2)}%`, borderRadius: 5, background: 'linear-gradient(90deg, var(--accent), var(--accent2))' }} />
-            </div>
+          <div style={{ height: 7, borderRadius: 2, background: 'var(--bg2)', overflow: 'hidden' }}>
+            <div style={{ height: '100%', width: `${barWidth(kpi.s2)}%`, borderRadius: 2, background: 'var(--text)' }} />
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <div style={{ flex: 1, position: 'relative', height: 16, background: 'var(--bg2)', borderRadius: 8, overflow: 'hidden' }}>
+          <div style={{ flex: 1, position: 'relative', height: 10, background: 'var(--bg2)', borderRadius: 2, overflow: 'hidden' }}>
             <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--border2)' }} />
             <div style={{
-              position: 'absolute', top: 2, bottom: 2, borderRadius: 6, background: color,
-              opacity: kpi.huge ? 0.95 : 0.3,
-              boxShadow: kpi.huge ? `0 0 10px 0 ${color}80` : 'none',
+              position: 'absolute', top: 0, bottom: 0, borderRadius: 2, background: color,
+              opacity: kpi.huge ? 1 : 0.3,
               left: positive ? '50%' : `${50 - halfDeltaWidth}%`,
               width: `${Math.max(halfDeltaWidth, kpi.delta === 0 ? 0 : 1.5)}%`,
             }} />
           </div>
-          <div style={{ width: 92, flexShrink: 0, textAlign: 'right', fontSize: 14, fontFamily: 'var(--mono)', fontWeight: 800, color }}>{deltaLabel}</div>
+          <div style={{ width: 92, flexShrink: 0, textAlign: 'right', fontSize: 13, fontFamily: 'var(--mono)', fontWeight: 700, color }}>{deltaLabel}</div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: 13, fontFamily: 'var(--mono)', fontWeight: 700, color }}>
-          <span style={{ fontSize: 10 }}>{arrow}</span>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color }}>
+          <span style={{ fontSize: 9 }}>{arrow}</span>
           <span>{pctLabel}</span>
         </div>
       </div>
@@ -268,8 +279,8 @@ function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
 function KpiGroup({ title, kpis, scale, onHoverAsin }) {
   if (kpis.length === 0) return null;
   return (
-    <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 14, overflow: 'hidden' }}>
-      <div style={{ padding: '12px 20px', fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--accent2)', borderBottom: '1px solid var(--border)' }}>
+    <div>
+      <div style={{ padding: '10px 20px 6px', fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--muted)' }}>
         {title}
       </div>
       {kpis.map((kpi, i) => <KpiRow key={kpi.key} kpi={kpi} scale={scale} onHoverAsin={onHoverAsin} isLast={i === kpis.length - 1} />)}
@@ -280,7 +291,7 @@ function KpiGroup({ title, kpis, scale, onHoverAsin }) {
 export default function TestBoard() {
   const isMobile = useIsMobile();
   const [presetId, setPresetId] = useState('lm');
-  const [periods, setPeriods] = useState(() => PRESETS[0].build());
+  const [periods, setPeriods] = useState(() => PRESETS.find(p => p.id === 'lm').build());
   const [channel, setChannel] = useState('all');
   const [asinTip, setAsinTip] = useState(null);
 
@@ -331,11 +342,11 @@ export default function TestBoard() {
 
       {!loading && !error && data && (
         <div style={{ overflowX: 'auto' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 20, minWidth: 760 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: ROW_GRID, columnGap: 18, padding: '0 20px' }}>
+          <div style={{ border: '1px solid var(--border)', borderRadius: 8, minWidth: 760 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: ROW_GRID, columnGap: 18, padding: '10px 20px', borderBottom: '1px solid var(--border)' }}>
               <div />
-              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>Prior year · Current</div>
-              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>Δ vs prior year</div>
+              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>PY · Current</div>
+              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>Δ vs PY</div>
               <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700, textAlign: 'right' }}>Δ%</div>
             </div>
             {groups.map(g => <KpiGroup key={g.title} title={g.title} kpis={g.kpis} scale={scale} onHoverAsin={setAsinTip} />)}
