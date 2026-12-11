@@ -66,13 +66,24 @@ const fmtSignedPp = (n) => {
 };
 const fmtSignedPct1 = (n) => {
   const v = parseFloat(n || 0);
-  return (v < 0 ? '−' : '+') + Math.abs(v).toFixed(1);
+  return (v < 0 ? '−' : '+') + Math.abs(v).toFixed(1) + '%';
 };
 const fmtPct1 = (n) => parseFloat(n || 0).toFixed(1) + '%';
 
 // Favorable/unfavorable, not up/down — a falling TACOS is good, a falling margin isn't.
 const isFavorable = (kpi) => kpi.direction === 'lower_better' ? kpi.delta <= 0 : kpi.delta >= 0;
 const kpiColor = (kpi, huge) => !huge ? 'var(--muted)' : (isFavorable(kpi) ? 'var(--green)' : 'var(--red)');
+
+// Shared grid so the header row and every KPI row stay pixel-locked to each other.
+const ROW_GRID = '1fr 210px 190px 90px';
+
+// Named clusters instead of an accounting subtotal hierarchy — gives the board some
+// visual structure without "imitating P&L structure".
+const GROUPS = [
+  { title: 'Revenue & Margin', keys: ['net_revenue', 'gross_margin', 'gross_margin_pct'] },
+  { title: 'Advertising', keys: ['ppc_cost', 'tacos_pct'] },
+  { title: 'Bottom Line', keys: ['product_contribution', 'opex', 'profit'] },
+];
 
 const dateInput = { background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)', padding: '5px 8px', fontSize: 12, fontFamily: 'var(--mono)' };
 
@@ -164,66 +175,104 @@ function Insight({ insight, onHoverAsin }) {
   if (!insight) return null;
   return (
     <div style={{
-      marginTop: 6, fontSize: 12, color: 'var(--accent2)', background: 'var(--accent)10',
-      border: '1px solid var(--accent)30', borderRadius: 7, padding: '6px 10px', lineHeight: 1.5,
+      marginTop: 10, fontSize: 12.5, color: 'var(--accent2)', background: 'var(--accent)12',
+      border: '1px solid var(--accent)30', borderRadius: 8, padding: '9px 12px', lineHeight: 1.55,
+      display: 'flex', gap: 7,
     }}>
-      {insight.text}{insight.asins.length > 0 && ' '}
-      {insight.asins.map((a, i) => (
-        <React.Fragment key={a.asin || a.sku || i}>
-          <AsinChip a={a} onHover={onHoverAsin} /> ({a.metric_label}){i < insight.asins.length - 1 ? ', ' : ''}
-        </React.Fragment>
-      ))}
+      <span style={{ flexShrink: 0 }}>💡</span>
+      <span>
+        {insight.text}{insight.asins.length > 0 && ' '}
+        {insight.asins.map((a, i) => (
+          <React.Fragment key={a.asin || a.sku || i}>
+            <AsinChip a={a} onHover={onHoverAsin} /> ({a.metric_label}){i < insight.asins.length - 1 ? ', ' : ''}
+          </React.Fragment>
+        ))}
+      </span>
     </div>
   );
 }
 
-// One row of the board — a Zebra-BI-style PY/AC comparison: two thin value bars (PY, then
-// AC, on a scale shared across every KPI of the same unit so lengths are comparable), a
-// small diverging Δ bar, and a Δ% arrow indicator. Only "huge" KPIs (flagged server-side)
+// One row of the board — a Zebra-BI-style PY/AC comparison: two value bars (PY outlined,
+// AC solid, on a scale shared across every KPI of the same unit so lengths are comparable),
+// a diverging Δ bar with its value, and a Δ% arrow. Only "huge" KPIs (flagged server-side)
 // get colored instead of muted, and only they can carry a root-cause insight underneath.
-function KpiRow({ kpi, scale, onHoverAsin }) {
+function KpiRow({ kpi, scale, onHoverAsin, isLast }) {
   const isPct = kpi.unit === 'percent';
   const valueMax = isPct ? 100 : scale.maxValue;
   const deltaMax = isPct ? scale.maxPpDelta : scale.maxCurrencyDelta;
-  const barWidth = (v) => Math.min(Math.abs(v) / (valueMax || 1), 1) * 100;
+  // A real but tiny bar (e.g. OPEX next to Net Revenue) gets a 1.5% floor so it reads as a
+  // deliberately small bar rather than appearing to have no data at all.
+  const barWidth = (v) => v === 0 ? 0 : Math.max(Math.min(Math.abs(v) / (valueMax || 1), 1) * 100, 1.5);
   const halfDeltaWidth = Math.min(Math.abs(kpi.delta) / (deltaMax || 1), 1) * 50;
   const color = kpiColor(kpi, kpi.huge);
   const positive = kpi.delta >= 0;
   const deltaLabel = isPct ? fmtSignedPp(kpi.delta) : fmtSigned(kpi.delta, scale.sym);
-  const pctLabel = isPct ? null : fmtSignedPct1(kpi.delta_pct);
-  const arrow = kpi.delta === 0 ? '•' : (positive ? '▲' : '▼');
+  // Δ% is always "how big a relative move was this vs its own PY value" — for a £ KPI
+  // that's the obvious reading; for a rate KPI (Margin%/TACOS) it answers a different
+  // question from the point delta already shown in the Δ column (e.g. a margin that fell
+  // 10pp off a 40% base fell by a quarter, relatively), so it's never just a duplicate.
+  const relPct = kpi.delta_pct !== undefined ? kpi.delta_pct : (kpi.s1 !== 0 ? (kpi.delta / Math.abs(kpi.s1) * 100) : null);
+  const pctLabel = relPct !== null ? fmtSignedPct1(relPct) : '—';
+  const valueLabel = isPct ? fmtPct1 : (v) => fmtMoney(v, scale.sym);
+  const arrow = kpi.delta === 0 ? '—' : (positive ? '▲' : '▼');
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '9px 0', borderBottom: '1px solid var(--border)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-        <div style={{ width: 150, flexShrink: 0, fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{kpi.label}</div>
-
-        <div style={{ width: 110, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <div style={{ height: 6, borderRadius: 3, background: 'var(--bg2)', overflow: 'hidden' }}>
-            <div style={{ height: '100%', width: `${barWidth(kpi.s1)}%`, background: 'var(--border)' }} />
-          </div>
-          <div style={{ height: 6, borderRadius: 3, background: 'var(--bg2)', overflow: 'hidden' }}>
-            <div style={{ height: '100%', width: `${barWidth(kpi.s2)}%`, background: 'var(--muted)' }} />
+    <div style={{ padding: '14px 20px', borderBottom: isLast ? 'none' : '1px solid var(--border)', transition: 'background 0.12s' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: ROW_GRID, columnGap: 18, alignItems: 'center' }}>
+        <div>
+          <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--text)', letterSpacing: '-0.01em' }}>{kpi.label}</div>
+          <div style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--mono)', marginTop: 2 }}>
+            {valueLabel(kpi.s1)} <span style={{ opacity: 0.5 }}>→</span> {valueLabel(kpi.s2)}
           </div>
         </div>
 
-        <div style={{ width: 90, flexShrink: 0, position: 'relative', height: 16, background: 'var(--bg2)', borderRadius: 4, overflow: 'hidden' }}>
-          <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--border)' }} />
-          <div style={{
-            position: 'absolute', top: 2, bottom: 2, borderRadius: 3, background: color,
-            opacity: kpi.huge ? 0.9 : 0.35,
-            left: positive ? '50%' : `${50 - halfDeltaWidth}%`,
-            width: `${halfDeltaWidth}%`,
-          }} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, justifySelf: 'start', width: '100%' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ width: 20, fontSize: 9, color: 'var(--muted)', fontWeight: 700 }}>PY</span>
+            <div style={{ flex: 1, height: 9, borderRadius: 5, background: 'var(--bg2)', overflow: 'hidden' }}>
+              <div style={{ height: '100%', width: `${barWidth(kpi.s1)}%`, borderRadius: 5, background: 'var(--border2)' }} />
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ width: 20, fontSize: 9, color: 'var(--accent2)', fontWeight: 700 }}>AC</span>
+            <div style={{ flex: 1, height: 9, borderRadius: 5, background: 'var(--bg2)', overflow: 'hidden' }}>
+              <div style={{ height: '100%', width: `${barWidth(kpi.s2)}%`, borderRadius: 5, background: 'linear-gradient(90deg, var(--accent), var(--accent2))' }} />
+            </div>
+          </div>
         </div>
-        <div style={{ width: 110, flexShrink: 0, fontSize: 12, fontFamily: 'var(--mono)', fontWeight: 700, color }}>{deltaLabel}</div>
 
-        <div style={{ width: 60, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, fontFamily: 'var(--mono)', color }}>
-          <span>{arrow}</span>
-          {pctLabel && <span>{pctLabel}</span>}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ flex: 1, position: 'relative', height: 16, background: 'var(--bg2)', borderRadius: 8, overflow: 'hidden' }}>
+            <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--border2)' }} />
+            <div style={{
+              position: 'absolute', top: 2, bottom: 2, borderRadius: 6, background: color,
+              opacity: kpi.huge ? 0.95 : 0.3,
+              boxShadow: kpi.huge ? `0 0 10px 0 ${color}80` : 'none',
+              left: positive ? '50%' : `${50 - halfDeltaWidth}%`,
+              width: `${Math.max(halfDeltaWidth, kpi.delta === 0 ? 0 : 1.5)}%`,
+            }} />
+          </div>
+          <div style={{ width: 92, flexShrink: 0, textAlign: 'right', fontSize: 14, fontFamily: 'var(--mono)', fontWeight: 800, color }}>{deltaLabel}</div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5, fontSize: 13, fontFamily: 'var(--mono)', fontWeight: 700, color }}>
+          <span style={{ fontSize: 10 }}>{arrow}</span>
+          <span>{pctLabel}</span>
         </div>
       </div>
       <Insight insight={kpi.insight} onHoverAsin={onHoverAsin} />
+    </div>
+  );
+}
+
+function KpiGroup({ title, kpis, scale, onHoverAsin }) {
+  if (kpis.length === 0) return null;
+  return (
+    <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 14, overflow: 'hidden' }}>
+      <div style={{ padding: '12px 20px', fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--accent2)', borderBottom: '1px solid var(--border)' }}>
+        {title}
+      </div>
+      {kpis.map((kpi, i) => <KpiRow key={kpi.key} kpi={kpi} scale={scale} onHoverAsin={onHoverAsin} isLast={i === kpis.length - 1} />)}
     </div>
   );
 }
@@ -250,19 +299,10 @@ export default function TestBoard() {
   const { data, loading, error } = useApi('/api/pnl-variance', params);
   const sym = data?.currency_symbol || '£';
 
-  // Interleaved so each rate sits right under the £ KPI it explains.
-  const rows = useMemo(() => {
+  const groups = useMemo(() => {
     if (!data) return [];
-    const byKey = Object.fromEntries(data.kpis.map(k => [k.key, k]));
-    const rateByKey = Object.fromEntries(data.rate_kpis.map(k => [k.key, k]));
-    return [
-      byKey.net_revenue,
-      byKey.gross_margin, rateByKey.gross_margin_pct,
-      byKey.ppc_cost, rateByKey.tacos_pct,
-      byKey.product_contribution,
-      byKey.opex,
-      byKey.profit,
-    ].filter(Boolean);
+    const byKey = Object.fromEntries([...data.kpis, ...data.rate_kpis].map(k => [k.key, k]));
+    return GROUPS.map(g => ({ title: g.title, kpis: g.keys.map(k => byKey[k]).filter(Boolean) }));
   }, [data]);
 
   const scale = useMemo(() => {
@@ -290,15 +330,16 @@ export default function TestBoard() {
       {error && <div style={{ color: '#f87171', fontSize: 13 }}>{error}</div>}
 
       {!loading && !error && data && (
-        <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 12, padding: '4px 18px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 0 4px', borderBottom: '1px solid var(--border)' }}>
-            <div style={{ width: 150, flexShrink: 0 }} />
-            <div style={{ width: 110, flexShrink: 0, fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>PY · Current</div>
-            <div style={{ width: 90, flexShrink: 0, fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em', textAlign: 'center' }}>Δ</div>
-            <div style={{ width: 110, flexShrink: 0 }} />
-            <div style={{ width: 60, flexShrink: 0, fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Δ%</div>
+        <div style={{ overflowX: 'auto' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 20, minWidth: 760 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: ROW_GRID, columnGap: 18, padding: '0 20px' }}>
+              <div />
+              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>Prior year · Current</div>
+              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>Δ vs prior year</div>
+              <div style={{ fontSize: 9, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700, textAlign: 'right' }}>Δ%</div>
+            </div>
+            {groups.map(g => <KpiGroup key={g.title} title={g.title} kpis={g.kpis} scale={scale} onHoverAsin={setAsinTip} />)}
           </div>
-          {rows.map(kpi => <KpiRow key={kpi.key} kpi={kpi} scale={scale} onHoverAsin={setAsinTip} />)}
         </div>
       )}
 
