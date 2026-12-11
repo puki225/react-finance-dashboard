@@ -5051,13 +5051,22 @@ app.get('/api/pvm', async (req, res) => {
         const rateEffect = bothPresent ? w1 * (rate2 - rate1) : 0;
 
         // ─── Rate driver breakdown: Price / Std COGS / Freight / Amazon fees / FBA fees ──
-        // Walks rate1 → rate2 one driver at a time (price first, then each cost bucket),
-        // each step re-pricing against price2 once price has moved — a sequential/
-        // waterfall attribution (same convention as the £ Price/Volume/Mix bridge, which
-        // is also order-dependent). Because each step is "previous rate + this driver's
-        // move, nothing else", the five deltas telescope exactly to (rate2 − rate1); no
-        // residual is left over for Mix to silently absorb. Members failing bothPresent
-        // get all-zero drivers — their whole rate delta already isn't in Rate, it's in Mix.
+        // Walks rate1 → rate2 one driver at a time — but unlike the £ bridge above (where
+        // being linear makes the walk order irrelevant), a RATE is cost ÷ price, so which
+        // price the cost steps are measured against matters a lot. Cost drivers are walked
+        // FIRST, all four measured against the fixed price1 denominator, so each one's
+        // %-point effect is purely w1 × Δ(cost per unit) / price1 — a function of that
+        // driver's own per-unit cost change only, never of what ASP did. A SKU whose unit
+        // cost didn't move YoY gets exactly 0 here even if its price was slashed; the old
+        // order re-priced every cost step against price2, so a lower ASP alone inflated
+        // (cost ÷ revenue) and leaked into the cost buckets even with flat unit costs.
+        // Price is walked LAST and picks up everything else: its own direct effect plus the
+        // price/cost interaction a ratio produces when both move together — i.e. price
+        // takes the full blow of any YoY ASP dilution instead of some of it being
+        // misattributed to Std COGS/Freight/Amazon Fees/FBA Fees. The five deltas still
+        // telescope exactly to (rate2 − rate1), so Mix is unaffected by this reordering.
+        // Members failing bothPresent get all-zero drivers — their whole rate delta
+        // already isn't in Rate, it's in Mix.
         let priceDriver = 0, cogsDriver = 0, freightDriver = 0, amzFeeDriver = 0, fbaFeeDriver = 0;
         if (bothPresent) {
           const price1 = a.revenue / a.units, price2 = b.revenue / b.units;
@@ -5068,17 +5077,17 @@ app.get('/api/pvm', async (req, res) => {
           const rateAt = (price, c1, c2, c3, c4) => (price - c1 - c2 - c3 - c4) / price * 100;
 
           const r0 = rateAt(price1, c1_1, c2_1, c3_1, c4_1); // = rate1
-          const r1 = rateAt(price2, c1_1, c2_1, c3_1, c4_1);
-          const r2 = rateAt(price2, c1_2, c2_1, c3_1, c4_1);
-          const r3 = rateAt(price2, c1_2, c2_2, c3_1, c4_1);
-          const r4 = rateAt(price2, c1_2, c2_2, c3_2, c4_1);
-          const r5 = rateAt(price2, c1_2, c2_2, c3_2, c4_2); // = rate2
+          const r1 = rateAt(price1, c1_2, c2_1, c3_1, c4_1); // Std COGS → period 2 (price still price1)
+          const r2 = rateAt(price1, c1_2, c2_2, c3_1, c4_1); // Freight → period 2
+          const r3 = rateAt(price1, c1_2, c2_2, c3_2, c4_1); // Amazon fees → period 2
+          const r4 = rateAt(price1, c1_2, c2_2, c3_2, c4_2); // FBA fees → period 2 (all costs now at period-2 levels)
+          const r5 = rateAt(price2, c1_2, c2_2, c3_2, c4_2); // Price → period 2 (= rate2)
 
-          priceDriver   = w1 * (r1 - r0);
-          cogsDriver    = w1 * (r2 - r1);
-          freightDriver = w1 * (r3 - r2);
-          amzFeeDriver  = w1 * (r4 - r3);
-          fbaFeeDriver  = w1 * (r5 - r4);
+          cogsDriver    = w1 * (r1 - r0);
+          freightDriver = w1 * (r2 - r1);
+          amzFeeDriver  = w1 * (r3 - r2);
+          fbaFeeDriver  = w1 * (r4 - r3);
+          priceDriver   = w1 * (r5 - r4);
         }
 
         pctByKey.set(key, {
