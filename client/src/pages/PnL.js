@@ -18,6 +18,7 @@ const LINE_FEE_LABELS = [
   ['shipping_chargeback', 'Shipping Chargeback'],
   ['refund_admin_fee', 'Refund Admin Fee'],
   ['mcf', 'MCF'],
+  ['destruction', 'Destruction Fees'],
 ];
 
 // COGS component breakdown — same labels used on the Product Breakdown page's per-SKU panel.
@@ -28,6 +29,7 @@ const COGS_LABELS = [
   ['quality', 'Quality / Inspection'],
   ['other', 'Other COGS'],
   ['returned', 'Returns Credit'],
+  ['scrap', 'Scrap'],
 ];
 
 const GROUPS = ['day', 'week', 'month', 'quarter', 'year'];
