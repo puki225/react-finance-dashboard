@@ -5179,6 +5179,64 @@ app.get('/api/pvm', async (req, res) => {
   } catch (err) { console.error(err); res.status(500).json({ error: err.message }); }
 });
 
+// ─── TEMPORARY diagnostic — refund-quantity vs matched-physical-return gap ──────────────
+// Checks the hypothesis behind an apparent Std COGS dilution in PVM's margin-% bridge: PVM's
+// `units` nets off ALL refunded quantity (amazon_order_line_refunds), but its Std COGS credit
+// only nets off quantity Amazon's FBA Customer Returns report actually matches back to a
+// physical return (amazon_customer_returns, nearest-in-time matched to a refund — the exact
+// join pvmBaseRows' own amazon_returns_cogs CTE uses, copied here for an apples-to-apples
+// comparison). A SKU with more refunds-without-a-matching-return in one period than the
+// other gets an artificially inflated cogs_std/units ratio with no real per-unit cost change.
+// Remove this route once the hypothesis is confirmed or ruled out against real data.
+app.get('/api/debug-returns-gap', async (req, res) => {
+  const {
+    s1_from = '2026-07-01', s1_to = '2026-09-30',
+    s2_from = '2026-10-01', s2_to = new Date(Date.now() - 86400000).toISOString().split('T')[0],
+  } = req.query;
+  const gapQuery = async (dateFrom, dateTo) => {
+    const result = await pool.query(`
+      WITH refund_qty AS (
+        SELECT olr.sku, SUM(olr.quantity_refunded)::int AS refunded_units
+        FROM amazon_order_line_refunds olr
+        WHERE olr.refund_date::date BETWEEN $1 AND $2
+        GROUP BY olr.sku
+      ),
+      matched_return_qty AS (
+        SELECT acr.sku, SUM(acr.quantity)::int AS returned_units
+        FROM amazon_customer_returns acr
+        JOIN amazon_orders ao ON ao.amazon_order_id = acr.amazon_order_id
+        LEFT JOIN LATERAL (
+          SELECT olr.refund_date FROM amazon_order_line_refunds olr
+          WHERE olr.amazon_order_id = acr.amazon_order_id AND olr.sku = acr.sku
+          ORDER BY ABS(EXTRACT(EPOCH FROM (olr.refund_date - acr.return_date::timestamptz))) ASC
+          LIMIT 1
+        ) rf ON true
+        WHERE COALESCE(rf.refund_date::date, acr.return_date) BETWEEN $1 AND $2
+        GROUP BY acr.sku
+      )
+      SELECT
+        COALESCE(r.sku, m.sku) AS sku,
+        COALESCE(r.refunded_units, 0)::int AS refunded_units,
+        COALESCE(m.returned_units, 0)::int AS returned_units,
+        (COALESCE(r.refunded_units, 0) - COALESCE(m.returned_units, 0))::int AS gap_units
+      FROM refund_qty r
+      FULL OUTER JOIN matched_return_qty m ON m.sku = r.sku
+      ORDER BY ABS(COALESCE(r.refunded_units, 0) - COALESCE(m.returned_units, 0)) DESC
+    `, [dateFrom, dateTo]);
+    const rows = result.rows;
+    const totals = rows.reduce((acc, r) => ({
+      refunded_units: acc.refunded_units + r.refunded_units,
+      returned_units: acc.returned_units + r.returned_units,
+      gap_units: acc.gap_units + r.gap_units,
+    }), { refunded_units: 0, returned_units: 0, gap_units: 0 });
+    return { from: dateFrom, to: dateTo, totals, top_skus: rows.slice(0, 15) };
+  };
+  try {
+    const [period1, period2] = await Promise.all([gapQuery(s1_from, s1_to), gapQuery(s2_from, s2_to)]);
+    res.json({ period1, period2 });
+  } catch (err) { console.error(err); res.status(500).json({ error: err.message }); }
+});
+
 // ─── P&L Variance board ─────────────────────────────────────────────────────────────────
 // Zebra-BI-style variance bridge: Gross Sales → (−Promos, −Returns) → Net Revenue →
 // (−Std COGS, −Freight, −Listing Fees, −Fulfillment Fees) → Gross Margin →
