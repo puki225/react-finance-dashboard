@@ -1397,6 +1397,16 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
     // "nearest" rather than "most recent prior"). A refund alone does NOT credit COGS here —
     // only a matching row in amazon_customer_returns (Amazon's FBA Customer Returns report)
     // does, since a refund only reverses revenue and doesn't mean the unit physically came back.
+    // Same credit-back rate as above, but reports the non-sellable-disposition slice
+    // separately (total_cogs_scrapped) alongside the existing unfiltered total
+    // (total_cogs_returned, unchanged — still credits every return regardless of
+    // disposition). This isn't a replacement of the returns credit: it's an additional
+    // read of the same join, so a unit that comes back CUSTOMER_DAMAGED/DEFECTIVE/etc.
+    // (i.e. not resellable) also surfaces its original standard-cost rate as its own
+    // number, for the Scrap P&L line below to carve out of the combined Std COGS total.
+    // NULL/unrecognised disposition is treated as sellable (benefit of the doubt — we
+    // only flag scrap on explicit non-SELLABLE evidence from Amazon's own report).
+    const isScrapDisposition = `acr.disposition IS NOT NULL AND UPPER(acr.disposition) != 'SELLABLE'`;
     const returnsCogsResult = includeAmazon ? await pool.query(`
       SELECT GREATEST(DATE_TRUNC('${trunc}', COALESCE(rf.refund_date, acr.return_date)), $1::date)::date AS period,
         SUM(acr.quantity * (
@@ -1409,7 +1419,18 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
           + COALESCE(NULLIF(ce.cogs_demurrage, 0), NULLIF(sp.cogs_demurrage, 0), 0)
           + COALESCE(NULLIF(ce.cogs_quality,   0), NULLIF(sp.cogs_quality,   0), 0)
           + COALESCE(NULLIF(ce.cogs_other,     0), NULLIF(sp.cogs_other,     0), 0)
-        ))::numeric AS total_cogs_returned
+        ))::numeric AS total_cogs_returned,
+        SUM(CASE WHEN ${isScrapDisposition} THEN acr.quantity * (
+          COALESCE(
+            NULLIF(ce.cogs_standard, 0), NULLIF(sp.cogs_standard, 0),
+            CASE WHEN COALESCE(ce.cogs_standard,0)+COALESCE(ce.cogs_freight,0)+COALESCE(ce.cogs_demurrage,0)+COALESCE(ce.cogs_quality,0)+COALESCE(ce.cogs_other,0) = 0
+              AND COALESCE(sp.cogs_standard,0)+COALESCE(sp.cogs_freight,0)+COALESCE(sp.cogs_demurrage,0)+COALESCE(sp.cogs_quality,0)+COALESCE(sp.cogs_other,0) = 0
+              THEN COALESCE(ce.unit_cogs, sp.unit_cogs, 0) ELSE 0 END, 0)
+          + COALESCE(NULLIF(ce.cogs_freight,   0), NULLIF(sp.cogs_freight,   0), 0)
+          + COALESCE(NULLIF(ce.cogs_demurrage, 0), NULLIF(sp.cogs_demurrage, 0), 0)
+          + COALESCE(NULLIF(ce.cogs_quality,   0), NULLIF(sp.cogs_quality,   0), 0)
+          + COALESCE(NULLIF(ce.cogs_other,     0), NULLIF(sp.cogs_other,     0), 0)
+        ) ELSE 0 END)::numeric AS total_cogs_scrapped
       FROM amazon_customer_returns acr
       JOIN amazon_orders ao ON ao.amazon_order_id = acr.amazon_order_id
       LEFT JOIN sku_parameters sp ON sp.sku = acr.sku
@@ -1508,6 +1529,17 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
       GROUP BY 1
     `, [dateFrom, dateTo]);
 
+    // Destruction/removal fees — Amazon's charge for disposing of (not selling) FBA
+    // inventory, synced via amazon-spapi-proxy's amazon_removal_fees (see runSyncFinances'
+    // RemovalShipmentEventList handling). fee_amount is already stored negative (a cost) at
+    // sync time, unlike mcf_fees/ltsf_charges above which store a positive magnitude — so,
+    // unlike those, this is NOT negated again below.
+    const destructionResult = await pool.query(`
+      SELECT GREATEST(DATE_TRUNC('${trunc}', fee_date), $1::date)::date AS period, SUM(fee_amount / vat_divisor_seller())::numeric AS amount
+      FROM amazon_removal_fees WHERE fee_date::date BETWEEN $1 AND $2
+      GROUP BY 1
+    `, [dateFrom, dateTo]);
+
     const reportingCurrency = await getReportingCurrency();
     const fxRate = await getPeriodRate('GBP', reportingCurrency, dateFrom, dateTo);
     const fx = (n) => (parseFloat(n || 0) * fxRate);
@@ -1530,9 +1562,14 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
       };
     }
     const returnsCogsByPeriod = {};
+    const scrapCogsByPeriod = {};
     for (const r of returnsCogsResult.rows) {
-      returnsCogsByPeriod[r.period.toISOString().split('T')[0]] = parseFloat(r.total_cogs_returned || 0);
+      const key = r.period.toISOString().split('T')[0];
+      returnsCogsByPeriod[key] = parseFloat(r.total_cogs_returned || 0);
+      scrapCogsByPeriod[key] = parseFloat(r.total_cogs_scrapped || 0);
     }
+    const destructionByPeriod = {};
+    for (const r of destructionResult.rows) destructionByPeriod[r.period.toISOString().split('T')[0]] = parseFloat(r.amount || 0);
     const ppcByPeriod = {};
     const ppcUnitsByPeriod = {};
     for (const r of ppcResult.rows) {
@@ -1617,10 +1654,18 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
         quality: -fx(r?.cogs_quality || 0),
         other: -fx(r?.cogs_other || 0),
         // Credit-back for genuine physical returns only (amazon_customer_returns), not every
-        // refund — see returnsCogsResult above.
+        // refund — see returnsCogsResult above. Unchanged by the scrap carve-out below: still
+        // credits every matched return regardless of disposition.
         returned: fx(returnsCogsByPeriod[periodKey] || 0),
+        // Write-off for returns Amazon's own report marks as not sellable (disposition !=
+        // SELLABLE) — valued at the same standard-cost rate as a sale, but shown as its own
+        // negative line rather than silently netting to zero inside Std COGS the way a
+        // resellable return correctly does via `returned` above. This is additive (not a
+        // transfer out of `returned`, which keeps crediting the same as before) — see
+        // isScrapDisposition above for exactly which dispositions count.
+        scrap: -fx(scrapCogsByPeriod[periodKey] || 0),
       };
-      cogs.total = cogs.standard + cogs.freight + cogs.demurrage + cogs.quality + cogs.other + cogs.returned;
+      cogs.total = cogs.standard + cogs.freight + cogs.demurrage + cogs.quality + cogs.other + cogs.returned + cogs.scrap;
       const refundFees = refundFeesByPeriod[periodKey] || { commission_refunded: 0, refund_admin_fee: 0, digital_services_refunded: 0 };
       const lineFees = {
         commission: -fx(r?.fee_commission || 0),
@@ -1644,6 +1689,10 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
         // unmatched-but-still-real charges Amazon's Financial Events report under
         // FBAPerUnitFulfillmentFee (see mcfAccountFeeByPeriod above — already negative).
         mcf: -fx(mcfByPeriod[periodKey] || 0) + fx(mcfAccountFeeByPeriod[periodKey] || 0),
+        // Amazon's fee for disposing of (destroying/liquidating/donating) FBA inventory —
+        // see amazon_removal_fees comment above. Already negative from the sync, so fx() is
+        // applied without an extra unary minus (unlike fba_fulfillment/mcf above).
+        destruction: fx(destructionByPeriod[periodKey] || 0),
       };
       const lineFeesTotal = Object.values(lineFees).reduce((s, v) => s + v, 0); // negative
       const accountFeesRaw = accountFeesByPeriod[periodKey] || {};
@@ -1707,6 +1756,7 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
           quality: cogs.quality.toFixed(2),
           other: cogs.other.toFixed(2),
           returned: cogs.returned.toFixed(2),
+          scrap: cogs.scrap.toFixed(2),
           total: cogs.total.toFixed(2),
         },
         fees: {
@@ -1720,6 +1770,7 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
           shipping_chargeback: lineFees.shipping_chargeback.toFixed(2),
           refund_admin_fee: lineFees.refund_admin_fee.toFixed(2),
           mcf: lineFees.mcf.toFixed(2),
+          destruction: lineFees.destruction.toFixed(2),
           total: lineFeesTotal.toFixed(2),
         },
         ppc_cost: ppcCost.toFixed(2),
@@ -1764,6 +1815,8 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
       ...Object.keys(adjustmentsByPeriod),
       ...Object.keys(mcfByPeriod),
       ...Object.keys(mcfAccountFeeByPeriod),
+      ...Object.keys(scrapCogsByPeriod),
+      ...Object.keys(destructionByPeriod),
     ]);
     const linesByPeriod = {};
     for (const r of linesResult.rows) linesByPeriod[r.period.toISOString().split('T')[0]] = r;
@@ -1804,6 +1857,8 @@ async function computePnl({ from, to, group = 'month', channel = 'all', brand, p
       digital_services_refunded: Object.values(refundFeesByPeriod).reduce((s, v) => s + (v.digital_services_refunded || 0), 0),
     };
     returnsCogsByPeriod['__total__'] = sumMap(returnsCogsByPeriod);
+    scrapCogsByPeriod['__total__'] = sumMap(scrapCogsByPeriod);
+    destructionByPeriod['__total__'] = sumMap(destructionByPeriod);
     ppcByPeriod['__total__'] = sumMap(ppcByPeriod);
     ppcUnitsByPeriod['__total__'] = sumMap(ppcUnitsByPeriod);
     vineUnitsByPeriod['__total__'] = sumMap(vineUnitsByPeriod);
@@ -5295,17 +5350,22 @@ app.get('/api/pnl-variance', async (req, res) => {
     const stdCogs1 = n(t1.cogs.standard) + n(t1.cogs.demurrage) + n(t1.cogs.quality) + n(t1.cogs.other) + n(t1.cogs.returned);
     const stdCogs2 = n(t2.cogs.standard) + n(t2.cogs.demurrage) + n(t2.cogs.quality) + n(t2.cogs.other) + n(t2.cogs.returned);
     const freight1 = n(t1.cogs.freight), freight2 = n(t2.cogs.freight);
+    // Scrap — write-off for returns Amazon marks as not sellable (see cogs.scrap in
+    // computePnl). Kept out of the Std COGS bucket above on purpose: Std COGS unchanged,
+    // Scrap additive, so the two still sum exactly to cogs.total.
+    const scrap1 = n(t1.cogs.scrap), scrap2 = n(t2.cogs.scrap);
 
-    // Listing Fees = everything in Fees except fulfillment (referral/closing/digital
-    // services/giftwrap/shipping chargeback + their refund adjustments); Fulfillment Fees =
-    // FBA + MCF (see PVM.js's own fulfillmentFeeLabel for why it's channel-dependent) — the
-    // two sum exactly to fees.total.
+    // Listing Fees = everything in Fees except fulfillment/destruction (referral/closing/
+    // digital services/giftwrap/shipping chargeback + their refund adjustments); Fulfillment
+    // Fees = FBA + MCF (see PVM.js's own fulfillmentFeeLabel for why it's channel-dependent);
+    // Destruction Fees = amazon_removal_fees — the three sum exactly to fees.total.
     const listingKeys = ['commission', 'commission_refunded', 'fixed_closing', 'variable_closing', 'digital_services', 'giftwrap', 'shipping_chargeback', 'refund_admin_fee'];
     const sumFees = (t, keys) => keys.reduce((s, k) => s + n(t.fees[k]), 0);
     const listingFees1 = sumFees(t1, listingKeys), listingFees2 = sumFees(t2, listingKeys);
     const fulfillmentFees1 = n(t1.fees.fba_fulfillment) + n(t1.fees.mcf);
     const fulfillmentFees2 = n(t2.fees.fba_fulfillment) + n(t2.fees.mcf);
     const fulfillmentLabel = channel === 'amazon' ? 'FBA Fees' : channel === 'shopify' ? 'MCF Fees' : 'Fulfillment Fees';
+    const destructionFees1 = n(t1.fees.destruction), destructionFees2 = n(t2.fees.destruction);
 
     // Storage / Storage Surcharge are pattern-matched from Amazon's own itemized fee_type
     // strings (not hardcoded against a list we've confirmed against this account's real
@@ -5329,9 +5389,11 @@ app.get('/api/pnl-variance', async (req, res) => {
       bridgeLine('returns', 'Returns', abs(n(t1.total_refunded)), abs(n(t2.total_refunded)), { direction: 'lower_better', relative: true }),
       bridgeLine('net_revenue', 'Net Revenue', netRevenue1, netRevenue2, { relative: true, isSubtotal: true }),
       bridgeLine('std_cogs', 'Std COGS', abs(stdCogs1), abs(stdCogs2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('scrap', 'Scrap', abs(scrap1), abs(scrap2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
       bridgeLine('freight', 'Freight', abs(freight1), abs(freight2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
       bridgeLine('listing_fees', 'Listing Fees', abs(listingFees1), abs(listingFees2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
       bridgeLine('fulfillment_fees', fulfillmentLabel, abs(fulfillmentFees1), abs(fulfillmentFees2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
+      bridgeLine('destruction_fees', 'Destruction Fees', abs(destructionFees1), abs(destructionFees2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
       bridgeLine('gross_margin', 'Gross Margin', n(t1.gross_margin), n(t2.gross_margin), { netRevenue1, netRevenue2, isSubtotal: true }),
       bridgeLine('ppc_cost', 'Ad Spend', abs(n(t1.ppc_cost)), abs(n(t2.ppc_cost)), { direction: 'lower_better', netRevenue1, netRevenue2 }),
       bridgeLine('storage', 'Storage', abs(storage1), abs(storage2), { direction: 'lower_better', netRevenue1, netRevenue2 }),
