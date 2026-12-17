@@ -4721,13 +4721,20 @@ async function pvmBaseRows(dateFrom, dateTo, channel, excludeVine = false) {
   // them for the margin-rate bridge's Std COGS vs Freight drivers, and grouped by country too
   // since PVM's grain is (country, sku) not just sku. A refund alone does NOT credit COGS -
   // only a matching row in amazon_customer_returns (a physical unit actually came back) does.
+  // Non-sellable-disposition slice of the same credit-back, reported separately
+  // (cogs_std_scrapped) — see isScrapDisposition in /api/pnl's computePnl for the same
+  // convention. Additive, not a replacement: cogs_std_returned above still credits every
+  // matched return regardless of disposition, so the existing Std COGS driver is
+  // unchanged; Scrap is a brand new driver surfacing what used to net invisibly to zero.
+  const isScrapDisposition = `acr.disposition IS NOT NULL AND UPPER(acr.disposition) != 'SELLABLE'`;
   const returnsCogsSql = channel !== 'shopify' ? `
     amazon_returns_cogs AS (
       SELECT
         COALESCE(ao.shipping_country, 'Unknown') AS country,
         acr.sku,
         SUM(acr.quantity * ${cogsStdExpr})::numeric AS cogs_std_returned,
-        SUM(acr.quantity * ${cogsFreightExpr})::numeric AS cogs_freight_returned
+        SUM(acr.quantity * ${cogsFreightExpr})::numeric AS cogs_freight_returned,
+        SUM(CASE WHEN ${isScrapDisposition} THEN acr.quantity * ${cogsStdExpr} ELSE 0 END)::numeric AS cogs_std_scrapped
       FROM amazon_customer_returns acr
       JOIN amazon_orders ao ON ao.amazon_order_id = acr.amazon_order_id
       LEFT JOIN sku_parameters sp ON sp.sku = acr.sku
@@ -4783,12 +4790,27 @@ async function pvmBaseRows(dateFrom, dateTo, channel, excludeVine = false) {
       GROUP BY 1, 2
     )` : '';
 
+  // Destruction/removal fees — Amazon's charge for disposing of FBA inventory (synced via
+  // amazon-spapi-proxy's amazon_removal_fees, see runSyncFinances' RemovalShipmentEventList
+  // handling). No country on the source table (a removal isn't tied to a destination country
+  // the way a sale/return is), so this joins on SKU only and lands under country 'Unknown' —
+  // same fallback already used elsewhere for missing shipping_country. fee_amount is stored
+  // negative (a cost) at sync time; flipped positive here to match fee_amz/fee_fba's
+  // positive-magnitude convention.
+  const destructionSql = channel !== 'shopify' ? `
+    amazon_destruction_fees AS (
+      SELECT 'Unknown' AS country, sku, -SUM(fee_amount / vat_divisor_seller())::numeric AS destruction_fee
+      FROM amazon_removal_fees WHERE fee_date::date BETWEEN $1 AND $2
+      GROUP BY sku
+    )` : '';
+
   // Which channel CTEs feed the union — 'all' stacks both.
   const parts = [];
   if (channel !== 'shopify') parts.push(amazonSql);
   if (channel !== 'amazon') parts.push(shopifySql);
   if (returnsCogsSql) parts.push(returnsCogsSql);
   if (mcfSql) parts.push(mcfSql);
+  if (destructionSql) parts.push(destructionSql);
   const salesUnion = [
     channel !== 'shopify' ? 'SELECT country, sku, product_title, units, net_before_refunds, fee_amz, fee_fba, cogs_std, cogs_freight FROM amazon_sales' : null,
     channel !== 'amazon' ? 'SELECT country, sku, product_title, units, net_before_refunds, fee_amz, fee_fba, cogs_std, cogs_freight FROM shopify_sales' : null,
@@ -4814,12 +4836,18 @@ async function pvmBaseRows(dateFrom, dateTo, channel, excludeVine = false) {
     joinLines.push(`FULL OUTER JOIN shopify_mcf mcf ON mcf.country = COALESCE(${countryParts.join(', ')}) AND mcf.sku = COALESCE(${skuParts.join(', ')})`);
     countryParts.push('mcf.country'); skuParts.push('mcf.sku');
   }
+  if (channel !== 'shopify') {
+    joinLines.push(`FULL OUTER JOIN amazon_destruction_fees adf ON adf.country = COALESCE(${countryParts.join(', ')}) AND adf.sku = COALESCE(${skuParts.join(', ')})`);
+    countryParts.push('adf.country'); skuParts.push('adf.sku');
+  }
   const countryExpr = `COALESCE(${countryParts.join(', ')})`;
   const skuExpr = `COALESCE(${skuParts.join(', ')})`;
   joinLines.push(`LEFT JOIN sku_parameters sp ON sp.sku = ${skuExpr}`);
   const cogsStdReturnedExpr = channel !== 'shopify' ? 'COALESCE(rc.cogs_std_returned, 0)' : '0';
   const cogsFreightReturnedExpr = channel !== 'shopify' ? 'COALESCE(rc.cogs_freight_returned, 0)' : '0';
+  const cogsStdScrappedExpr = channel !== 'shopify' ? 'COALESCE(rc.cogs_std_scrapped, 0)' : '0';
   const mcfFeeExpr = channel !== 'amazon' ? 'COALESCE(mcf.mcf_fee, 0)' : '0';
+  const destructionFeeExpr = channel !== 'shopify' ? 'COALESCE(adf.destruction_fee, 0)' : '0';
 
   const result = await pool.query(`
     WITH ${parts.join(',\n')},
@@ -4854,12 +4882,18 @@ async function pvmBaseRows(dateFrom, dateTo, channel, excludeVine = false) {
       (COALESCE(s.net_before_refunds, 0) - COALESCE(r.refunded, 0))::numeric AS net_revenue,
       (COALESCE(s.cogs_std, 0) - ${cogsStdReturnedExpr})::numeric AS cogs_std,
       (COALESCE(s.cogs_freight, 0) - ${cogsFreightReturnedExpr})::numeric AS cogs_freight,
-      (COALESCE(s.cogs_std, 0) + COALESCE(s.cogs_freight, 0) - ${cogsStdReturnedExpr} - ${cogsFreightReturnedExpr})::numeric AS cogs,
+      -- Write-off for non-sellable-disposition returns — additive on top of cogs_std above
+      -- (which keeps crediting every return the same as before), not carved out of it. See
+      -- isScrapDisposition / amazon_returns_cogs above.
+      (${cogsStdScrappedExpr})::numeric AS scrap,
+      (COALESCE(s.cogs_std, 0) + COALESCE(s.cogs_freight, 0) - ${cogsStdReturnedExpr} - ${cogsFreightReturnedExpr} + ${cogsStdScrappedExpr})::numeric AS cogs,
       -- Commission/digital-services refunds are credits (subtracted); the admin fee refunds
       -- charge is added on top; FBA fulfillment fees aren't refunded.
       (COALESCE(s.fee_amz, 0) - COALESCE(r.fee_commission_refunded, 0) + COALESCE(r.fee_refund_admin, 0) - COALESCE(r.fee_digital_services_refunded, 0))::numeric AS fee_amz,
       (COALESCE(s.fee_fba, 0) + ${mcfFeeExpr})::numeric AS fee_fba,
-      (COALESCE(s.fee_amz, 0) + COALESCE(s.fee_fba, 0) + ${mcfFeeExpr} - COALESCE(r.fee_commission_refunded, 0) + COALESCE(r.fee_refund_admin, 0) - COALESCE(r.fee_digital_services_refunded, 0))::numeric AS fees
+      -- Amazon's fee for disposing of (not selling) FBA inventory — see amazon_destruction_fees above.
+      (${destructionFeeExpr})::numeric AS fee_destruction,
+      (COALESCE(s.fee_amz, 0) + COALESCE(s.fee_fba, 0) + ${mcfFeeExpr} + ${destructionFeeExpr} - COALESCE(r.fee_commission_refunded, 0) + COALESCE(r.fee_refund_admin, 0) - COALESCE(r.fee_digital_services_refunded, 0))::numeric AS fees
     ${joinLines.join('\n    ')}
   `, [dateFrom, dateTo]);
   return result.rows;
@@ -4945,12 +4979,14 @@ async function computePvm({
     // £ bridge above happens to be showing, since a margin RATE is profit ÷ revenue.
     const revenueOf = (r, fx) => parseFloat(r.net_revenue || 0) * fx;
     // Granular cost drivers, tracked unconditionally alongside revenue — only consumed
-    // by the margin-rate sub-bridge below (Price/Std COGS/Freight/Amazon fees/FBA fees),
-    // but cheap enough to accumulate regardless of metric/marginView.
+    // by the margin-rate sub-bridge below (Price/Std COGS/Scrap/Freight/Amazon fees/FBA
+    // fees/Destruction fees), but cheap enough to accumulate regardless of metric/marginView.
     const cogsStdOf     = (r, fx) => parseFloat(r.cogs_std || 0) * fx;
+    const scrapOf        = (r, fx) => parseFloat(r.scrap || 0) * fx;
     const cogsFreightOf = (r, fx) => parseFloat(r.cogs_freight || 0) * fx;
     const feeAmzOf       = (r, fx) => parseFloat(r.fee_amz || 0) * fx;
     const feeFbaOf       = (r, fx) => parseFloat(r.fee_fba || 0) * fx;
+    const feeDestructionOf = (r, fx) => parseFloat(r.fee_destruction || 0) * fx;
 
     const accumulate = (rows, fx) => {
       const acc = new Map();
@@ -4964,7 +5000,7 @@ async function computePvm({
           acc.set(key, {
             key, label: labelOf(r), asin: r.asin, parent_asin: r.parent_asin, sku: r.sku,
             product_name: r.product_name, image_url: r.image_url, value: 0, units: 0, revenue: 0,
-            cogs_std: 0, cogs_freight: 0, fee_amz: 0, fee_fba: 0,
+            cogs_std: 0, scrap: 0, cogs_freight: 0, fee_amz: 0, fee_fba: 0, fee_destruction: 0,
           });
         }
         const m = acc.get(key);
@@ -4972,9 +5008,11 @@ async function computePvm({
         m.units += parseInt(r.units || 0, 10);
         m.revenue += revenueOf(r, fx);
         m.cogs_std += cogsStdOf(r, fx);
+        m.scrap += scrapOf(r, fx);
         m.cogs_freight += cogsFreightOf(r, fx);
         m.fee_amz += feeAmzOf(r, fx);
         m.fee_fba += feeFbaOf(r, fx);
+        m.fee_destruction += feeDestructionOf(r, fx);
       }
       return acc;
     };
@@ -4997,8 +5035,8 @@ async function computePvm({
     // Per-member bridge. Volume is priced at the blended avg1 (not the member's own
     // price) so that what the member's own price premium/discount contributes lands
     // in mix instead of being absorbed into volume — and so members sum to the totals.
-    const zeroAcc = { value: 0, units: 0, revenue: 0, cogs_std: 0, cogs_freight: 0, fee_amz: 0, fee_fba: 0 };
-    const profitOf = (m) => m.revenue - m.cogs_std - m.cogs_freight - m.fee_amz - m.fee_fba;
+    const zeroAcc = { value: 0, units: 0, revenue: 0, cogs_std: 0, scrap: 0, cogs_freight: 0, fee_amz: 0, fee_fba: 0, fee_destruction: 0 };
+    const profitOf = (m) => m.revenue - m.cogs_std - m.scrap - m.cogs_freight - m.fee_amz - m.fee_fba - m.fee_destruction;
     const members = memberKeys.map(key => {
       const a = acc1.get(key) || zeroAcc;
       const b = acc2.get(key) || zeroAcc;
@@ -5023,29 +5061,36 @@ async function computePvm({
       // bridge's price_effect/cogs_effect/etc below, just left in £ (no ÷price×100 to
       // convert to a rate) and NOT revenue-share weighted — a plain per-member £ figure,
       // consistent with how 'price'/'volume' above are already unweighted.
-      // Exact sub-split of 'price': asp+cogs+freight+amzFee+fbaFee telescopes to it.
-      let priceAsp = price, priceCogs = 0, priceFreight = 0, priceAmzFee = 0, priceFbaFee = 0;
+      // Exact sub-split of 'price': asp+cogs+scrap+freight+amzFee+fbaFee+destructionFee
+      // telescopes to it.
+      let priceAsp = price, priceCogs = 0, priceScrap = 0, priceFreight = 0, priceAmzFee = 0, priceFbaFee = 0, priceDestruction = 0;
       if (isMargin && bothPresent) {
         // ASP (revenue/unit) — NOT p1/p2, which are already margin/unit (net of cost) in
         // this mode. The walk needs the gross selling price to subtract costs FROM.
         const asp1 = a.revenue / a.units, asp2 = b.revenue / b.units;
         const c1_1 = a.cogs_std / a.units,     c1_2 = b.cogs_std / b.units;
-        const c2_1 = a.cogs_freight / a.units, c2_2 = b.cogs_freight / b.units;
-        const c3_1 = a.fee_amz / a.units,      c3_2 = b.fee_amz / b.units;
-        const c4_1 = a.fee_fba / a.units,      c4_2 = b.fee_fba / b.units;
-        const marginPerUnitAt = (price, c1, c2, c3, c4) => price - c1 - c2 - c3 - c4;
+        const c2_1 = a.scrap / a.units,        c2_2 = b.scrap / b.units;
+        const c3_1 = a.cogs_freight / a.units, c3_2 = b.cogs_freight / b.units;
+        const c4_1 = a.fee_amz / a.units,      c4_2 = b.fee_amz / b.units;
+        const c5_1 = a.fee_fba / a.units,      c5_2 = b.fee_fba / b.units;
+        const c6_1 = a.fee_destruction / a.units, c6_2 = b.fee_destruction / b.units;
+        const marginPerUnitAt = (price, c1, c2, c3, c4, c5, c6) => price - c1 - c2 - c3 - c4 - c5 - c6;
 
-        const m1 = marginPerUnitAt(asp2, c1_1, c2_1, c3_1, c4_1);
-        const m2 = marginPerUnitAt(asp2, c1_2, c2_1, c3_1, c4_1);
-        const m3 = marginPerUnitAt(asp2, c1_2, c2_2, c3_1, c4_1);
-        const m4 = marginPerUnitAt(asp2, c1_2, c2_2, c3_2, c4_1);
-        const m5 = marginPerUnitAt(asp2, c1_2, c2_2, c3_2, c4_2); // = p2
+        const m1 = marginPerUnitAt(asp2, c1_1, c2_1, c3_1, c4_1, c5_1, c6_1);
+        const m2 = marginPerUnitAt(asp2, c1_2, c2_1, c3_1, c4_1, c5_1, c6_1);
+        const m3 = marginPerUnitAt(asp2, c1_2, c2_2, c3_1, c4_1, c5_1, c6_1);
+        const m4 = marginPerUnitAt(asp2, c1_2, c2_2, c3_2, c4_1, c5_1, c6_1);
+        const m5 = marginPerUnitAt(asp2, c1_2, c2_2, c3_2, c4_2, c5_1, c6_1);
+        const m6 = marginPerUnitAt(asp2, c1_2, c2_2, c3_2, c4_2, c5_2, c6_1);
+        const m7 = marginPerUnitAt(asp2, c1_2, c2_2, c3_2, c4_2, c5_2, c6_2); // = p2
 
-        priceAsp     = (m1 - p1)  * b.units;
-        priceCogs    = (m2 - m1)  * b.units;
-        priceFreight = (m3 - m2)  * b.units;
-        priceAmzFee  = (m4 - m3)  * b.units;
-        priceFbaFee  = (m5 - m4)  * b.units;
+        priceAsp         = (m1 - p1)  * b.units;
+        priceCogs        = (m2 - m1)  * b.units;
+        priceScrap       = (m3 - m2)  * b.units;
+        priceFreight     = (m4 - m3)  * b.units;
+        priceAmzFee      = (m5 - m4)  * b.units;
+        priceFbaFee      = (m6 - m5)  * b.units;
+        priceDestruction = (m7 - m6)  * b.units;
       }
 
       return {
@@ -5061,8 +5106,8 @@ async function computePvm({
         s2_revenue: b.revenue, s2_profit: profitOf(b),
         price, volume,
         // £ sub-split of price — Margin £ mode only, see derivation above.
-        price_asp: priceAsp, price_cogs: priceCogs, price_freight: priceFreight,
-        price_amz_fee: priceAmzFee, price_fba_fee: priceFbaFee,
+        price_asp: priceAsp, price_cogs: priceCogs, price_scrap: priceScrap, price_freight: priceFreight,
+        price_amz_fee: priceAmzFee, price_fba_fee: priceFbaFee, price_destruction: priceDestruction,
         mix: delta - price - volume,
         delta,
       };
@@ -5074,12 +5119,14 @@ async function computePvm({
     const volumeEffect    = sum(members, m => m.volume);
     const mixEffect       = totalDelta - priceEffect - volumeEffect;
     // Exact sub-split of priceEffect by cost driver — Margin £ mode only (see per-member
-    // derivation above); in Revenue mode price_asp === price and the other four are 0.
+    // derivation above); in Revenue mode price_asp === price and the other six are 0.
     const priceAspEffect     = sum(members, m => m.price_asp);
     const priceCogsEffect    = sum(members, m => m.price_cogs);
+    const priceScrapEffect   = sum(members, m => m.price_scrap);
     const priceFreightEffect = sum(members, m => m.price_freight);
     const priceAmzFeeEffect  = sum(members, m => m.price_amz_fee);
     const priceFbaFeeEffect  = sum(members, m => m.price_fba_fee);
+    const priceDestructionEffect = sum(members, m => m.price_destruction);
 
     // ─── Margin-rate (percentage-point) bridge — Margin mode only ──────────────────
     // A margin RATE (profit ÷ revenue) is a ratio, not an additive £ amount, so it can't
@@ -5128,11 +5175,12 @@ async function computePvm({
         const bothPresent = rev1 !== 0 && rev2 !== 0 && a.units > 0 && b.units > 0;
         const rateEffect = bothPresent ? w1 * (rate2 - rate1) : 0;
 
-        // ─── Rate driver breakdown: Price / Std COGS / Freight / Amazon fees / FBA fees ──
+        // ─── Rate driver breakdown: Price / Std COGS / Scrap / Freight / Amazon fees /
+        // FBA fees / Destruction fees ──
         // Walks rate1 → rate2 one driver at a time — but unlike the £ bridge above (where
         // being linear makes the walk order irrelevant), a RATE is cost ÷ price, so which
         // price the cost steps are measured against matters a lot. Cost drivers are walked
-        // FIRST, all four measured against the fixed price1 denominator, so each one's
+        // FIRST, all six measured against the fixed price1 denominator, so each one's
         // %-point effect is purely w1 × Δ(cost per unit) / price1 — a function of that
         // driver's own per-unit cost change only, never of what ASP did. A SKU whose unit
         // cost didn't move YoY gets exactly 0 here even if its price was slashed; the old
@@ -5141,31 +5189,37 @@ async function computePvm({
         // Price is walked LAST and picks up everything else: its own direct effect plus the
         // price/cost interaction a ratio produces when both move together — i.e. price
         // takes the full blow of any YoY ASP dilution instead of some of it being
-        // misattributed to Std COGS/Freight/Amazon Fees/FBA Fees. The five deltas still
-        // telescope exactly to (rate2 − rate1), so Mix is unaffected by this reordering.
+        // misattributed to the cost drivers. The seven deltas still telescope exactly to
+        // (rate2 − rate1), so Mix is unaffected by this reordering.
         // Members failing bothPresent get all-zero drivers — their whole rate delta
         // already isn't in Rate, it's in Mix.
-        let priceDriver = 0, cogsDriver = 0, freightDriver = 0, amzFeeDriver = 0, fbaFeeDriver = 0;
+        let priceDriver = 0, cogsDriver = 0, scrapDriver = 0, freightDriver = 0, amzFeeDriver = 0, fbaFeeDriver = 0, destructionDriver = 0;
         if (bothPresent) {
           const price1 = a.revenue / a.units, price2 = b.revenue / b.units;
           const c1_1 = a.cogs_std / a.units,     c1_2 = b.cogs_std / b.units;
-          const c2_1 = a.cogs_freight / a.units, c2_2 = b.cogs_freight / b.units;
-          const c3_1 = a.fee_amz / a.units,      c3_2 = b.fee_amz / b.units;
-          const c4_1 = a.fee_fba / a.units,      c4_2 = b.fee_fba / b.units;
-          const rateAt = (price, c1, c2, c3, c4) => (price - c1 - c2 - c3 - c4) / price * 100;
+          const c2_1 = a.scrap / a.units,        c2_2 = b.scrap / b.units;
+          const c3_1 = a.cogs_freight / a.units, c3_2 = b.cogs_freight / b.units;
+          const c4_1 = a.fee_amz / a.units,      c4_2 = b.fee_amz / b.units;
+          const c5_1 = a.fee_fba / a.units,      c5_2 = b.fee_fba / b.units;
+          const c6_1 = a.fee_destruction / a.units, c6_2 = b.fee_destruction / b.units;
+          const rateAt = (price, c1, c2, c3, c4, c5, c6) => (price - c1 - c2 - c3 - c4 - c5 - c6) / price * 100;
 
-          const r0 = rateAt(price1, c1_1, c2_1, c3_1, c4_1); // = rate1
-          const r1 = rateAt(price1, c1_2, c2_1, c3_1, c4_1); // Std COGS → period 2 (price still price1)
-          const r2 = rateAt(price1, c1_2, c2_2, c3_1, c4_1); // Freight → period 2
-          const r3 = rateAt(price1, c1_2, c2_2, c3_2, c4_1); // Amazon fees → period 2
-          const r4 = rateAt(price1, c1_2, c2_2, c3_2, c4_2); // FBA fees → period 2 (all costs now at period-2 levels)
-          const r5 = rateAt(price2, c1_2, c2_2, c3_2, c4_2); // Price → period 2 (= rate2)
+          const r0 = rateAt(price1, c1_1, c2_1, c3_1, c4_1, c5_1, c6_1); // = rate1
+          const r1 = rateAt(price1, c1_2, c2_1, c3_1, c4_1, c5_1, c6_1); // Std COGS → period 2 (price still price1)
+          const r2 = rateAt(price1, c1_2, c2_2, c3_1, c4_1, c5_1, c6_1); // Scrap → period 2
+          const r3 = rateAt(price1, c1_2, c2_2, c3_2, c4_1, c5_1, c6_1); // Freight → period 2
+          const r4 = rateAt(price1, c1_2, c2_2, c3_2, c4_2, c5_1, c6_1); // Amazon fees → period 2
+          const r5 = rateAt(price1, c1_2, c2_2, c3_2, c4_2, c5_2, c6_1); // FBA fees → period 2
+          const r6 = rateAt(price1, c1_2, c2_2, c3_2, c4_2, c5_2, c6_2); // Destruction fees → period 2 (all costs now at period-2 levels)
+          const r7 = rateAt(price2, c1_2, c2_2, c3_2, c4_2, c5_2, c6_2); // Price → period 2 (= rate2)
 
-          cogsDriver    = w1 * (r1 - r0);
-          freightDriver = w1 * (r2 - r1);
-          amzFeeDriver  = w1 * (r3 - r2);
-          fbaFeeDriver  = w1 * (r4 - r3);
-          priceDriver   = w1 * (r5 - r4);
+          cogsDriver        = w1 * (r1 - r0);
+          scrapDriver       = w1 * (r2 - r1);
+          freightDriver     = w1 * (r3 - r2);
+          amzFeeDriver      = w1 * (r4 - r3);
+          fbaFeeDriver      = w1 * (r5 - r4);
+          destructionDriver = w1 * (r6 - r5);
+          priceDriver       = w1 * (r7 - r6);
         }
 
         pctByKey.set(key, {
@@ -5173,9 +5227,11 @@ async function computePvm({
           rate_effect: rateEffect,
           price_effect: priceDriver,
           cogs_effect: cogsDriver,
+          scrap_effect: scrapDriver,
           freight_effect: freightDriver,
           amz_fee_effect: amzFeeDriver,
           fba_fee_effect: fbaFeeDriver,
+          destruction_effect: destructionDriver,
           mix_effect_pct: deltaContribution - rateEffect,
           delta_pct: deltaContribution,
         });
@@ -5195,9 +5251,11 @@ async function computePvm({
         // Sub-drivers of rate_effect — sum to it exactly (see per-member comment above).
         price_effect: sum(members, m => m.price_effect),
         cogs_effect: sum(members, m => m.cogs_effect),
+        scrap_effect: sum(members, m => m.scrap_effect),
         freight_effect: sum(members, m => m.freight_effect),
         amz_fee_effect: sum(members, m => m.amz_fee_effect),
         fba_fee_effect: sum(members, m => m.fba_fee_effect),
+        destruction_effect: sum(members, m => m.destruction_effect),
         mix_effect: pctMixEffect,
         total_delta_pct: totalPctDelta,
       };
@@ -5215,8 +5273,8 @@ async function computePvm({
       scenario2: { from: s2_from, to: s2_to, value: s2Value, units: s2Units, avg_price: avg2 },
       bridge: {
         price: priceEffect, volume: volumeEffect, mix: mixEffect, total_delta: totalDelta,
-        price_asp: priceAspEffect, price_cogs: priceCogsEffect, price_freight: priceFreightEffect,
-        price_amz_fee: priceAmzFeeEffect, price_fba_fee: priceFbaFeeEffect,
+        price_asp: priceAspEffect, price_cogs: priceCogsEffect, price_scrap: priceScrapEffect, price_freight: priceFreightEffect,
+        price_amz_fee: priceAmzFeeEffect, price_fba_fee: priceFbaFeeEffect, price_destruction: priceDestructionEffect,
       },
       margin_pct_bridge: marginPctBridge,
       members,

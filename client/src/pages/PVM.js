@@ -286,9 +286,9 @@ function BridgeChart({ bars, isMobile }) {
 // showPctOfBase (Revenue mode only — see the call site) appends each effect's size as
 // a % of scenario-1's value alongside its £ figure, so "how much of the move is Price
 // vs Volume vs Mix" reads at a glance instead of requiring mental division.
-// showMarginDrivers (Margin's £ view) explodes Price into the same Std COGS/Freight/
-// Amazon Fees/FBA Fees drivers the % bridge already shows, just left in £ — mirrors
-// the table below exactly.
+// showMarginDrivers (Margin's £ view) explodes Price into the same Std COGS/Scrap/
+// Freight/Amazon Fees/FBA Fees/Destruction Fees drivers the % bridge already shows,
+// just left in £ — mirrors the table below exactly.
 function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDrivers, channel }) {
   const c1 = s1.value;
   let c = c1;
@@ -297,9 +297,11 @@ function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDri
     const steps = [
       ['Price', 'ASP per unit', bridge.price_asp],
       ['Std COGS', 'unit cost of goods', bridge.price_cogs],
+      ['Scrap', 'non-sellable returns write-off', bridge.price_scrap],
       ['Freight', 'inbound freight/unit', bridge.price_freight],
       ['Amazon Fees', 'referral + closing fees', bridge.price_amz_fee],
       [fulfillmentFeeLabel(channel), 'fulfillment fee/unit', bridge.price_fba_fee],
+      ['Destruction Fees', 'FBA disposal fee/unit', bridge.price_destruction],
     ];
     for (const [label, sub, value] of steps) {
       const start = c; c += value;
@@ -343,29 +345,34 @@ function Waterfall({ bridge, s1, s2, sym, isMobile, showPctOfBase, showMarginDri
   );
 }
 
-// ─── Margin-rate (%) bridge — Price/Std COGS/Freight/Amazon fees/FBA fees/Mix ──────
+// ─── Margin-rate (%) bridge — Price/Std COGS/Scrap/Freight/Amazon fees/FBA fees/
+// Destruction fees/Mix ──────
 // A margin RATE (profit ÷ revenue) is a ratio, not an additive £ amount, so unlike
 // the £ bridge there is no independent "volume" effect — scaling volume uniformly
 // doesn't move a ratio at all. What used to be one lumped "Rate" bar is exploded into
-// its 5 underlying drivers (they telescope exactly to the old Rate figure — see the
+// its 7 underlying drivers (they telescope exactly to the old Rate figure — see the
 // server's /api/pvm margin_pct_bridge comment for the derivation); Mix is unchanged.
 function MarginPctWaterfall({ pctBridge, s1, s2, isMobile, channel }) {
   const c1 = pctBridge.scenario1_pct;
   const c2 = c1 + pctBridge.price_effect;
   const c3 = c2 + pctBridge.cogs_effect;
-  const c4 = c3 + pctBridge.freight_effect;
-  const c5 = c4 + pctBridge.amz_fee_effect;
-  const c6 = c5 + pctBridge.fba_fee_effect; // == c1 + rate_effect
-  const c7 = c6 + pctBridge.mix_effect; // == scenario2_pct, bar the balancing rounding
+  const c4 = c3 + pctBridge.scrap_effect;
+  const c5 = c4 + pctBridge.freight_effect;
+  const c6 = c5 + pctBridge.amz_fee_effect;
+  const c7 = c6 + pctBridge.fba_fee_effect;
+  const c8 = c7 + pctBridge.destruction_effect; // == c1 + rate_effect
+  const c9 = c8 + pctBridge.mix_effect; // == scenario2_pct, bar the balancing rounding
 
   const bars = [
     { label: 'Scenario 1', sub: `${s1.from} → ${s1.to}`, start: 0, end: c1, kind: 'total', display: fmtPct(c1) },
     { label: 'Price', sub: 'ASP per unit', start: c1, end: c2, kind: 'effect', value: pctBridge.price_effect, display: fmtSignedPct(pctBridge.price_effect) },
     { label: 'Std COGS', sub: 'unit cost of goods', start: c2, end: c3, kind: 'effect', value: pctBridge.cogs_effect, display: fmtSignedPct(pctBridge.cogs_effect) },
-    { label: 'Freight', sub: 'inbound freight/unit', start: c3, end: c4, kind: 'effect', value: pctBridge.freight_effect, display: fmtSignedPct(pctBridge.freight_effect) },
-    { label: 'Amazon Fees', sub: 'referral + closing fees', start: c4, end: c5, kind: 'effect', value: pctBridge.amz_fee_effect, display: fmtSignedPct(pctBridge.amz_fee_effect) },
-    { label: fulfillmentFeeLabel(channel), sub: 'fulfillment fee/unit', start: c5, end: c6, kind: 'effect', value: pctBridge.fba_fee_effect, display: fmtSignedPct(pctBridge.fba_fee_effect) },
-    { label: 'Mix', sub: 'balancing figure', start: c6, end: c7, kind: 'effect', value: pctBridge.mix_effect, display: fmtSignedPct(pctBridge.mix_effect) },
+    { label: 'Scrap', sub: 'non-sellable returns write-off', start: c3, end: c4, kind: 'effect', value: pctBridge.scrap_effect, display: fmtSignedPct(pctBridge.scrap_effect) },
+    { label: 'Freight', sub: 'inbound freight/unit', start: c4, end: c5, kind: 'effect', value: pctBridge.freight_effect, display: fmtSignedPct(pctBridge.freight_effect) },
+    { label: 'Amazon Fees', sub: 'referral + closing fees', start: c5, end: c6, kind: 'effect', value: pctBridge.amz_fee_effect, display: fmtSignedPct(pctBridge.amz_fee_effect) },
+    { label: fulfillmentFeeLabel(channel), sub: 'fulfillment fee/unit', start: c6, end: c7, kind: 'effect', value: pctBridge.fba_fee_effect, display: fmtSignedPct(pctBridge.fba_fee_effect) },
+    { label: 'Destruction Fees', sub: 'FBA disposal fee/unit', start: c7, end: c8, kind: 'effect', value: pctBridge.destruction_effect, display: fmtSignedPct(pctBridge.destruction_effect) },
+    { label: 'Mix', sub: 'balancing figure', start: c8, end: c9, kind: 'effect', value: pctBridge.mix_effect, display: fmtSignedPct(pctBridge.mix_effect) },
     { label: 'Scenario 2', sub: `${s2.from} → ${s2.to}`, start: 0, end: pctBridge.scenario2_pct, kind: 'total', display: fmtPct(pctBridge.scenario2_pct) },
   ];
 
@@ -637,11 +644,11 @@ export default function PVM() {
       s1_margin_pct: marginPct(sumOf('s1_revenue'), sumOf('s1_profit')),
       s2_margin_pct: marginPct(sumOf('s2_revenue'), sumOf('s2_profit')),
       price: sumOf('price'), volume: sumOf('volume'), mix: sumOf('mix'), delta: sumOf('delta'),
-      price_asp: sumOf('price_asp'), price_cogs: sumOf('price_cogs'), price_freight: sumOf('price_freight'),
-      price_amz_fee: sumOf('price_amz_fee'), price_fba_fee: sumOf('price_fba_fee'),
-      price_effect: sumOf('price_effect'), cogs_effect: sumOf('cogs_effect'),
+      price_asp: sumOf('price_asp'), price_cogs: sumOf('price_cogs'), price_scrap: sumOf('price_scrap'), price_freight: sumOf('price_freight'),
+      price_amz_fee: sumOf('price_amz_fee'), price_fba_fee: sumOf('price_fba_fee'), price_destruction: sumOf('price_destruction'),
+      price_effect: sumOf('price_effect'), cogs_effect: sumOf('cogs_effect'), scrap_effect: sumOf('scrap_effect'),
       freight_effect: sumOf('freight_effect'), amz_fee_effect: sumOf('amz_fee_effect'),
-      fba_fee_effect: sumOf('fba_fee_effect'), rate_effect: sumOf('rate_effect'),
+      fba_fee_effect: sumOf('fba_fee_effect'), destruction_effect: sumOf('destruction_effect'), rate_effect: sumOf('rate_effect'),
       mix_effect_pct: sumOf('mix_effect_pct'), delta_pct: sumOf('delta_pct'),
     };
   };
@@ -724,8 +731,8 @@ export default function PVM() {
       scenario2: { ...data.scenario2, value: s2Value, units: s2Units, avg_price: s2Units ? s2Value / s2Units : 0 },
       bridge: {
         price: sumOf('price'), volume: sumOf('volume'), mix: sumOf('mix'), total_delta: s2Value - s1Value,
-        price_asp: sumOf('price_asp'), price_cogs: sumOf('price_cogs'), price_freight: sumOf('price_freight'),
-        price_amz_fee: sumOf('price_amz_fee'), price_fba_fee: sumOf('price_fba_fee'),
+        price_asp: sumOf('price_asp'), price_cogs: sumOf('price_cogs'), price_scrap: sumOf('price_scrap'), price_freight: sumOf('price_freight'),
+        price_amz_fee: sumOf('price_amz_fee'), price_fba_fee: sumOf('price_fba_fee'), price_destruction: sumOf('price_destruction'),
       },
     };
   }, [data, rawMembers, selfSelectionActive, filters]);
@@ -921,7 +928,7 @@ export default function PVM() {
               </span>
             </div>
             <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', minWidth: (showProduct ? (canShowPct ? 1100 : 1180) : (canShowPct ? 1020 : 1100)) + (showMarginDrivers ? 480 : 0), borderCollapse: 'collapse', fontSize: 12 }}>
+              <table style={{ width: '100%', minWidth: (showProduct ? (canShowPct ? 1340 : 1180) : (canShowPct ? 1260 : 1100)) + (showMarginDrivers ? 720 : 0), borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
                   <tr style={{ background: 'var(--bg3)' }}>
                     {(canShowPct ? [
@@ -932,9 +939,11 @@ export default function PVM() {
                       { label: 'S2 Margin %', key: 's2_margin_pct' },
                       { label: 'Price', key: 'price_effect' },
                       { label: 'Std COGS', key: 'cogs_effect' },
+                      { label: 'Scrap', key: 'scrap_effect' },
                       { label: 'Freight', key: 'freight_effect' },
                       { label: 'Amazon Fees', key: 'amz_fee_effect' },
                       { label: fulfillmentFeeLabel(channel), key: 'fba_fee_effect' },
+                      { label: 'Destruction Fees', key: 'destruction_effect' },
                       { label: 'Mix', key: 'mix_effect_pct' },
                       { label: 'Δ Total', key: 'delta_pct' },
                     ] : [
@@ -950,9 +959,11 @@ export default function PVM() {
                       { label: 'Price', key: showMarginDrivers ? 'price_asp' : 'price' },
                       ...(showMarginDrivers ? [
                         { label: 'Std COGS', key: 'price_cogs' },
+                        { label: 'Scrap', key: 'price_scrap' },
                         { label: 'Freight', key: 'price_freight' },
                         { label: 'Amazon Fees', key: 'price_amz_fee' },
                         { label: fulfillmentFeeLabel(channel), key: 'price_fba_fee' },
+                        { label: 'Destruction Fees', key: 'price_destruction' },
                       ] : []),
                       { label: 'Volume', key: 'volume' },
                       { label: 'Mix', key: 'mix' },
@@ -1044,9 +1055,11 @@ export default function PVM() {
                             {cell(fmtPct(m.s2_margin_pct), 'var(--muted)')}
                             {cell(fmtSignedPct(m.price_effect), effColor(m.price_effect))}
                             {cell(fmtSignedPct(m.cogs_effect), effColor(m.cogs_effect))}
+                            {cell(fmtSignedPct(m.scrap_effect), effColor(m.scrap_effect))}
                             {cell(fmtSignedPct(m.freight_effect), effColor(m.freight_effect))}
                             {cell(fmtSignedPct(m.amz_fee_effect), effColor(m.amz_fee_effect))}
                             {cell(fmtSignedPct(m.fba_fee_effect), effColor(m.fba_fee_effect))}
+                            {cell(fmtSignedPct(m.destruction_effect), effColor(m.destruction_effect))}
                             {cell(fmtSignedPct(m.mix_effect_pct), effColor(m.mix_effect_pct))}
                             {cell(fmtSignedPct(m.delta_pct), effColor(m.delta_pct))}
                           </>
@@ -1062,9 +1075,11 @@ export default function PVM() {
                             {cell(fmtPct(m.s2_margin_pct), 'var(--muted)')}
                             {cell(fmtSigned(showMarginDrivers ? m.price_asp : m.price, sym), effColor(showMarginDrivers ? m.price_asp : m.price))}
                             {showMarginDrivers && cell(fmtSigned(m.price_cogs, sym), effColor(m.price_cogs))}
+                            {showMarginDrivers && cell(fmtSigned(m.price_scrap, sym), effColor(m.price_scrap))}
                             {showMarginDrivers && cell(fmtSigned(m.price_freight, sym), effColor(m.price_freight))}
                             {showMarginDrivers && cell(fmtSigned(m.price_amz_fee, sym), effColor(m.price_amz_fee))}
                             {showMarginDrivers && cell(fmtSigned(m.price_fba_fee, sym), effColor(m.price_fba_fee))}
+                            {showMarginDrivers && cell(fmtSigned(m.price_destruction, sym), effColor(m.price_destruction))}
                             {cell(fmtSigned(m.volume, sym), effColor(m.volume))}
                             {cell(fmtSigned(m.mix, sym), effColor(m.mix))}
                             {cell(fmtSigned(m.delta, sym), effColor(m.delta))}
@@ -1086,9 +1101,11 @@ export default function PVM() {
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--muted)' }}>{fmtPct(data.margin_pct_bridge.scenario2_pct)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.price_effect)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.cogs_effect)}</td>
+                          <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.scrap_effect)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.freight_effect)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.amz_fee_effect)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.fba_fee_effect)}</td>
+                          <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.destruction_effect)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSignedPct(data.margin_pct_bridge.mix_effect)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)' }}>{fmtSignedPct(data.margin_pct_bridge.total_delta_pct)}</td>
                         </>
@@ -1104,9 +1121,11 @@ export default function PVM() {
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--muted)' }}>{fmtPct(tableTotals.s2_margin_pct)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(showMarginDrivers ? data.bridge.price_asp : data.bridge.price, sym)}</td>
                           {showMarginDrivers && <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.price_cogs, sym)}</td>}
+                          {showMarginDrivers && <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.price_scrap, sym)}</td>}
                           {showMarginDrivers && <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.price_freight, sym)}</td>}
                           {showMarginDrivers && <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.price_amz_fee, sym)}</td>}
                           {showMarginDrivers && <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.price_fba_fee, sym)}</td>}
+                          {showMarginDrivers && <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.price_destruction, sym)}</td>}
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.volume, sym)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)', color: 'var(--accent2)' }}>{fmtSigned(data.bridge.mix, sym)}</td>
                           <td style={{ padding: '11px 10px', textAlign: 'right', fontFamily: 'var(--mono)' }}>{fmtSigned(data.bridge.total_delta, sym)}</td>
